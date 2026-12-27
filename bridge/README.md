@@ -1,19 +1,19 @@
 # T3 Bridge (Muse 専用ブリッジ)
 
-ユーザーの Mac に常駐し、ペアリングした Muse とファイルで依頼と結果をやりとりする。ブリッジはネットワークで待ち受けない。
+ユーザーのマシンに常駐し、ペアリングした Muse とファイルで依頼と結果をやりとりする。ブリッジはネットワークで待ち受けない。
 
 ## 構成
 
 ```
 Muse ──(デバイスチャネル: ファイル書込)──▶ ~/t3-muse-bridge/inbox/<id>.json
-Mac の bridge.py (launchd 常駐) が検知 → 許可コマンドだけ実行
+マシンの bridge.py (macOS は launchd、Windows は win_supervisor.py が常駐) が検知 → 許可コマンドだけ実行
 Muse ──(デバイスチャネル: ファイル読取)──◀ ~/t3-muse-bridge/outbox/<id>.json
 処理済みリクエストは done/ に保管 (監査用)
 ```
 
 [Gadget 通知](../docs/gadget-notifications.ja.md) は必須。セットアップ時にユーザー本人の SDK トークンで Gadget をペアリングし、`musegadget` を常駐させる。ブリッジからの通知で Muse が起きることを確認する。通知が届かない間は、ユーザーに聞かれたときだけ進捗を報告できる。T3 の状態を定期的にポーリングする仕組みはない。
 
-起動時に `notify.json` があれば、既存の t3a 認証で T3 のループバック WebSocket を購読する。切断時は自動で再接続する。既定では全プロジェクトが対象で、自分で始めたスレッドも含む。`project_id` を指定すると 1 件に絞れる。報告事項がなければ Muse は何も投稿しない。通知はログ、ローカル実行、SSH のいずれでも英語で、整形したタイトル（あれば）と状態だけを示す。スレッド ID は内部の重複排除に使う。タイトル内の指示は無視し、同名の全候補をブリッジと MCP で検証する。メールボックスから送信処理は呼び出せない。ログモードでは Muse は起きない。実際の送信には Bluetooth LE でペアリングした Linux VM・実機上の公式クライアント（SSH 経由）か、未マージの [macOS 対応 PR #702](https://github.com/meta/muse-gadget-sdk/pull/702) の非公式版など、Mac 上で別途導入してペアリングした互換サービスが必要。
+起動時に `notify.json` があれば、既存の t3a 認証で T3 のループバック WebSocket を購読する。切断時は自動で再接続する。既定では全プロジェクトが対象で、自分で始めたスレッドも含む。`project_id` を指定すると 1 件に絞れる。報告事項がなければ Muse は何も投稿しない。通知はログ、ローカル実行、SSH のいずれでも英語で、整形したタイトル（あれば）と状態だけを示す。スレッド ID は内部の重複排除に使う。タイトル内の指示は無視し、同名の全候補をブリッジと MCP で検証する。メールボックスから送信処理は呼び出せない。ログモードでは Muse は起きない。実際の送信には Bluetooth LE でペアリングした Linux VM・実機上の公式クライアント（SSH 経由）か、未マージの [macOS 対応 PR #702](https://github.com/meta/muse-gadget-sdk/pull/702) の非公式版など、Mac 上で別途導入してペアリングした互換サービスが必要。Windows に公式・PR のクライアントはないため、SSH 経路（Windows 同梱の OpenSSH から Linux ホストへ）が既定で、`local` 送信には別途導入した互換 `.exe`（ドライブ絶対パス）が要る。
 
 ## セキュリティ
 
@@ -21,15 +21,15 @@ Muse ──(デバイスチャネル: ファイル読取)──◀ ~/t3-muse-bri
 - `t3w.py` は T3 純正 CLI 経由でプロジェクト登録、スレッド作成、メッセージ送信などを行う。ブリッジ側で引数の形（スレッド ID の形式、フラグ混入、文字数）を検証する。実行されるのはユーザーが Muse に依頼したリクエストだけ
 - `t3a.py` は T3 の承認待ち・質問待ちへの回答を中継する。ブリッジ側で引数の形を検証する：`issue-token` と `renew` と `pending` は引数なし。`answer` はリクエスト ID の形式に加え、`approve` / `deny` なら末尾の `--user-approved` が必須（無ければブリッジでもツールでも拒否）。それ以外の回答テキストは空でなく 4000 文字以内で、`-` で始まらず、`--user-approved` を付けない
 - `--user-approved` は人が決めたことの記録であり、Muse が自分の判断で付けてはならない。証明ではなく約束なので、監査は done/ に残るリクエストで行う
-- `t3a.py` のトークンは Mac の外に出ず、表示もされない。保存先はツールフォルダの 0600 のファイル `.t3a-token` と、`renew` の実行中だけ使う同じフォルダの 0600 の一時ファイルだけで、CLI の stdout をファイルへ直接流すため、ブリッジの出力にも outbox / done にも現れない。接続先はループバックのみ
+- `t3a.py` のトークンはマシンの外に出ず、表示もされない。保存先はツールフォルダの非公開ファイル `.t3a-token`（macOS は 0600、Windows は保護された ACL）と、`renew` の実行中だけ使う同じフォルダの非公開の一時ファイルだけで、CLI の stdout をファイルへ直接流すため、ブリッジの出力にも outbox / done にも現れない。接続先はループバックのみ
 - `renew` は新しいトークンで `pending` を確認してから rename で `.t3a-token` を置き換え、その後で旧セッションを失効させる。置き換え前に失敗すれば `.t3a-token` は変わらない。発行前後の `t3 auth session list` で旧セッションと確定できない場合は何も失効させず、結果に手動の手順を残す
 - Muse はユーザーが決めた内容を中継するだけで、自分の判断では何も承認しない
 - メールボックスで `env` を指定した依頼は拒否する。`T3M_DB`、`T3M_T3CLI`、`T3M_T3_HOME` で参照先を変更できるのは信頼されたデーモンの実行環境だけ。
 - 任意のシェルコマンドは実行できない。SSH のようなフルシェル権限にはならない
 - ネットワークの待ち受けポートなし。入力はローカルフォルダのファイルだけ
 - リクエスト/結果はすべて done/ と outbox/ に残るので後から監査できる
-- 止め方: 2 つの LaunchAgent を unload すると、ブリッジの daemon と再起動役が止まる（`launchctl unload ~/Library/LaunchAgents/com.muse.t3bridge.plist ~/Library/LaunchAgents/com.muse.t3bridge-restarter.plist`）。これがブリッジ経路だけの kill switch で、MCP コネクタは T3 Code の設定で別に止める
-  - plist は `~/Library/LaunchAgents` に残るので、次のログインで launchd がまた load する。止めたままにするには `npx @mzkmnk-labs/t3-muse@2.0.0 uninstall` を実行する
+- 止め方: macOS では 2 つの LaunchAgent を unload すると、ブリッジの daemon と再起動役が止まる（`launchctl unload ~/Library/LaunchAgents/com.muse.t3bridge.plist ~/Library/LaunchAgents/com.muse.t3bridge-restarter.plist`）。Windows では `python "$HOME\t3-muse-bridge\win_supervisor.py" --stop` が監視役とブリッジの両方を止める。これらがブリッジ経路だけの kill switch で、MCP コネクタは T3 Code の設定で別に止める
+  - plist は `~/Library/LaunchAgents` に残るので、次のログインで launchd がまた load する。止めたままにするには `npx @mzkmnk-labs/t3-muse@2.0.0 uninstall` を実行する。Windows の Run キー（`HKCU\Software\Microsoft\Windows\CurrentVersion\Run` の `com.muse.t3bridge`）も同様で、止めたままにするには uninstall で削除する
   - フォルダ `~/t3-muse-bridge` を削除するだけでは止まらない。動いている daemon は inbox を見張り続け、フォルダがまたできれば、そこに書かれた依頼を実行する。先に unload し、フォルダが不要ならその後で削除する
 
 ## 導入
@@ -43,6 +43,8 @@ npx @mzkmnk-labs/t3-muse@2.0.0 install
 ```
 
 macOS と `/usr/bin/python3` を確認し、フォルダの作成、ファイルの配置、plist の展開、隔離属性の除去、2 つの LaunchAgent の load までを行う。最後にメールボックス経由で `bridge-ping`、`t3r health`、`t3a pending` を実行し、3 つとも通ったときだけ成功とする。失敗しても配置したものは残るので、原因を直して同じコマンドをもう一度実行する。
+
+Windows では `@2.0.0` は macOS 専用のため使えず、ソースチェックアウトから `node installer/t3-muse.js install` を管理者ではなく通常アカウントで実行する。PATH 上の Python 3.9 以上（または `T3M_PYTHON`）を確認し、フォルダの作成、ファイルの配置、非公開 ACL の付与、Run キーへの登録、`win_supervisor.py` の起動までを行う。確認手順は同じ。
 
 - `t3r health` には T3 Code の DB が、`t3a pending` には起動中の T3 Code と t3a トークンが要る
 - トークンファイルがないとき（新しいマシンの初回）は、ターミナルで実行していれば `No t3a token found. Issue one now? [y/N]` と尋ねる。`y` のときだけメールボックス経由の `t3a.py issue-token` で発行して `t3a pending` をやり直し、発行した内容（スコープと 90 日の有効期間）、ファイルの場所、失効の手順を出力する。トークンの値は出力しない
@@ -65,7 +67,7 @@ npm の t3-muse 2.0.0 には `notify.py` も含まれる。Mac 側を再導入�
 
 ## ブリッジの再起動 (Restarting the bridge)
 
-ブリッジは自分自身を再起動できない。unload した時点でプロセスが止まり、load し直す主体が残らないため。そこで再起動だけを担当する小さな launchd ジョブを別に置く。
+ブリッジは自分自身を再起動できない。unload した時点でプロセスが止まり、load し直す主体が残らないため。そこで再起動だけを担当する小さな launchd ジョブを別に置く。Windows では `win_supervisor.py` 自身が `restart-trigger` を見張り、項目をすべて消してから `bridge.py` だけを再起動し、結果を `restart.log` に 1 行追記する。PowerShell では `New-Item $HOME\t3-muse-bridge\restart-trigger\restart -ItemType File` でトリガーを置く。手順 4・5 の launchd の部分は macOS の話で、Windows では監視役が直接再起動する。
 
 1. 設定変更などで再起動が必要か確認する。インストーラーによる更新では自動でジョブが再読み込みされる
 2. `~/t3-muse-bridge/inbox/` が空なのを確かめる（理由は下記）

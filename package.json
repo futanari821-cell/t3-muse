@@ -1,7 +1,7 @@
 {
   "name": "@mzkmnk-labs/t3-muse",
   "version": "2.0.0",
-  "description": "Installs the Mac side of t3-muse: the file mailbox bridge daemon and its tools.",
+  "description": "Installs the macOS or Windows side of t3-muse: the file mailbox bridge daemon and its tools.",
   "license": "MIT",
   "repository": {
     "type": "git",
@@ -14,6 +14,7 @@
     "installer/t3-muse.js",
     "bridge/bridge.py",
     "bridge/notify.py",
+    "bridge/win_supervisor.py",
     "bridge/restart-bridge.sh",
     "bridge/com.muse.t3bridge.plist",
     "bridge/com.muse.t3bridge-restarter.plist",

@@ -12,7 +12,7 @@ Use this skill after setup to run t3-muse day to day. Muse manages the work, rel
 
 ## Work as PM
 
-- Treat t3-muse as a companion that lets Muse manage work in T3 Code on the user's Mac while T3 Code does the implementation.
+- Treat t3-muse as a companion that lets Muse manage work in T3 Code on the user's machine while T3 Code does the implementation.
 
 - Act as PM rather than implementer. Break work into briefs, dispatch them to T3, track progress, verify results and report back to the user.
 
@@ -28,7 +28,7 @@ Use this skill after setup to run t3-muse day to day. Muse manages the work, rel
 
 - Look up the repository with `t3_project_list`. The default page size is currently 20 projects. If the project is missing from the first page, increase `limit` or pass the returned `nextCursor` as `cursor` on the next call. Keep checking pages until you find the project or `nextCursor` is `null`.
 
-- Use the existing project's `id` as `projectId`. Treat the repository as unregistered only if you reach the last page without a match. Ask the user for the intended existing folder on the Mac and permission to register it. With that permission, pass its absolute path to `t3w add-project` through the bridge and confirm the new ID with `t3_project_list`. The bridge cannot clone a repository.
+- Use the existing project's `id` as `projectId`. Treat the repository as unregistered only if you reach the last page without a match. Ask the user for the intended existing folder on the machine and permission to register it. With that permission, pass its absolute path to `t3w add-project` through the bridge and confirm the new ID with `t3_project_list`. On Windows the path is drive-letter absolute, such as `C:\repo`. The bridge cannot clone a repository.
 
 - Check page limits on other list tools too. For example, when looking for an existing thread with `t3_thread_list`, keep the same project and filters as you follow `nextCursor` so you don't miss an older thread.
 
@@ -85,7 +85,7 @@ Use this skill after setup to run t3-muse day to day. Muse manages the work, rel
 
 - Read the in-scope thread list (`t3_thread_list`, all pages, `includeSubagents: true` and either `allProjects: true` or the configured `projectId`), `t3r status`, `t3a pending` and MCP `t3_pending_request`. Compare the display titles after collapsing whitespace, removing controls, neutralizing quotes and limiting to 80 characters. Different titles can become identical. For every match, use the real thread ID from the list to check the current state and pending request IDs. Verify **all** candidates before reporting or relaying anything. Never pick the first match. If the title is absent, stale, or ambiguous, reconcile each project against saved records. Report only independently verified changes. If the intended target of a reply remains unclear, ask the user to disambiguate before relaying their decision.
 
-- Delivery requires a paired, running `musegadget` service. The official client requires a Linux VM or box with Bluetooth LE for pairing and SSH from the Mac. Local delivery requires a separately installed, compatible paired service such as the unofficial build from [macOS PR #702](https://github.com/meta/muse-gadget-sdk/pull/702). Verify receipt in the intended chat. A log entry or successful subscription alone cannot confirm delivery.
+- Delivery requires a paired, running `musegadget` service. The official client requires a Linux VM or box with Bluetooth LE for pairing and SSH from the machine. Local delivery requires a separately installed, compatible paired service such as the unofficial build from [macOS PR #702](https://github.com/meta/muse-gadget-sdk/pull/702). On Windows there is no Windows client or PR build (PR #702 is macOS-only), so use SSH with the bundled OpenSSH to a Linux host, or `local` only with a separately installed compatible `.exe`. Verify receipt in the intended chat. A log entry or successful subscription alone cannot confirm delivery.
 
 ## Check progress and report
 
@@ -123,7 +123,7 @@ Gadget notifications are required to wake Muse when T3 changes. If delivery is m
 
 - Write both clocks into the record this environment keeps across chats, such as your memory. Write it at setup and again after every renew and every re-approval: the day the grant was approved, the day about 30 days later when it comes due, the token's expires_at, and the last day an MCP read passed.
 
-- If issuance metadata is missing, ask the user for the expiry only. Mark unknown dates explicitly and never inspect the credential file. The expires_at that issue-token prints is counted on the Mac from the moment it issued the 90 day session, so record it as it is. The one renew prints comes from the T3 session list and is null when the lists do not single out the new session. Then record the day of the renew plus 90 days and mark it as estimated. When the grant's approval day is missing, ask the user when they approved it, and if nobody knows, offer to run the sign-in again so the clock starts from a known day.
+- If issuance metadata is missing, ask the user for the expiry only. Mark unknown dates explicitly and never inspect the credential file. The expires_at that issue-token prints is counted on the machine from the moment it issued the 90 day session, so record it as it is. The one renew prints comes from the T3 session list and is null when the lists do not single out the new session. Then record the day of the renew plus 90 days and mark it as estimated. When the grant's approval day is missing, ask the user when they approved it, and if nobody knows, offer to run the sign-in again so the clock starts from a known day.
 
 - Start the upkeep check by comparing today with the recorded dates. It costs only a read of the record and tells you which of the steps below are due.
 
@@ -131,7 +131,7 @@ Gadget notifications are required to wake Muse when T3 changes. If delivery is m
 
 - Renew the token once 14 days or fewer remain before the recorded expires_at, rather than waiting for t3a to answer TOKEN_REJECTED. Run t3a renew through the bridge while T3 Code is running, in the form and with the timeout the T3 Muse Bridge skill gives. This is the normal route, and it also works once the token has expired. A renew that fails before it swaps in the new token leaves the token file untouched. Report the facts it prints to the user, which are expires_at, old_session and, when one older session was found, previous_expires_at, and write the new expires_at into the record.
 
-- Treat the manual steps as the fallback. When old_session comes back left_active nothing was revoked, because renew revokes only what the session lists prove is the old session. Follow the note it prints: on the Mac, use the bundled T3 CLI session list and revoke commands and keep the t3-muse session issued last, because it belongs to the new token. When renew cannot run or the token is no longer wanted, revoke the session with those commands and delete the token file, then run issue-token again only to reissue.
+- Treat the manual steps as the fallback. When old_session comes back left_active nothing was revoked, because renew revokes only what the session lists prove is the old session. Follow the note it prints: on the machine, use the bundled T3 CLI session list and revoke commands and keep the t3-muse session issued last, because it belongs to the new token. On Windows those commands are `& "$HOME\.t3\bin\t3.cmd" auth session list` and `& "$HOME\.t3\bin\t3.cmd" auth session revoke <session-id>`. When renew cannot run or the token is no longer wanted, revoke the session with those commands and delete the token file, then run issue-token again only to reissue.
 
 - Tell the user once the grant is about five days from its due day, and offer to run the sign-in again at a time that suits them, so it does not lapse in the middle of a task. Start it only when they agree, and record the new approval day.
 
@@ -161,4 +161,4 @@ Gadget notifications are required to wake Muse when T3 changes. If delivery is m
 
 - Use an authorized GitHub connector for PRs and CI when available. Otherwise ask the original T3 thread to check and report, or flag the check as unavailable. Never assume a separate token or ask for one in chat. Send approved merge instructions to that thread.
 
-- Use the paired Mac device channel to place files and mailbox requests. It has no shell, so use the Bridge allowlist, a restart trigger file or a terminal step the user performs.
+- Use the paired machine device channel to place files and mailbox requests. It has no shell, so use the Bridge allowlist, a restart trigger file or a terminal step the user performs.

@@ -2,7 +2,7 @@
 
 Use this skill when the user asks to check, sync or update t3-muse skills, after a t3-muse merge or release, or when another skill spots version drift. Unless the user requests a sync or update, just compare and report.
 
-T3 Muse Starter handles first setup. T3 Muse PM can suggest a sync between tasks. The npm package supplies Mac files. Its version does not identify the GitHub skills commit. Work only in the user's Muse custom skills folder. Leave the Mac bridge, tools, credentials and other skills alone.
+T3 Muse Starter handles first setup. T3 Muse PM can suggest a sync between tasks. The npm package supplies the macOS machine files (`@2.0.0` is macOS-only; Windows installs come from a source checkout until a Windows release). Its version does not identify the GitHub skills commit. Work only in the user's Muse custom skills folder. Leave the machine bridge, tools, credentials and other skills alone.
 
 ## Choose one repository revision
 

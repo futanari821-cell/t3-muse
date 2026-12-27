@@ -14,7 +14,10 @@ cannot: readline's terminal mode, Ctrl-D and Ctrl-C, and the CLI exiting afterwa
 import json
 import os
 import plistlib
-import pty
+try:
+    import pty
+except ImportError:
+    pty = None
 import select
 import shutil
 import signal
@@ -47,6 +50,7 @@ PACKAGED = {
     "installer/t3-muse.js",
     "bridge/bridge.py",
     "bridge/notify.py",
+    "bridge/win_supervisor.py",
     "bridge/restart-bridge.sh",
     "bridge/com.muse.t3bridge.plist",
     "bridge/com.muse.t3bridge-restarter.plist",
@@ -144,11 +148,66 @@ echo '{TOKEN}'
 PRELOAD = r"""
 Object.defineProperty(process, 'platform', { value: process.env.SHIM_PLATFORM || 'darwin' });
 if (process.env.SHIM_ROOT) process.getuid = () => 0;
+if (process.env.SHIM_TTY) {
+  try { Object.defineProperty(process.stdin, 'isTTY', { value: true }); } catch {}
+}
+if (process.env.SHIM_QUEUE_EACCES) {
+  const fs = require('node:fs');
+  const realReaddir = fs.readdirSync;
+  fs.readdirSync = (p, ...rest) => {
+    if (String(p).replace(/\\/g, '/').endsWith('/inbox')) {
+      const e = new Error('EACCES: permission denied (stub)');
+      e.code = 'EACCES';
+      throw e;
+    }
+    return realReaddir(p, ...rest);
+  };
+}
+if (process.env.SHIM_PLATFORM === 'win32') {
+  // Production has no test bypasses: the elevation check and the winreg
+  // helper are intercepted here instead. The winreg helper is redirected
+  // to a JSON stub file, so the real registry is never touched.
+  const childProcess = require('node:child_process');
+  const realSpawnSync = childProcess.spawnSync;
+  childProcess.spawnSync = (program, args, options) => {
+    const fs = require('node:fs');
+    const file = process.env.REG_STUB_FILE;
+    const read = () => { try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch { return {}; } };
+    const write = (o) => { fs.writeFileSync(file, JSON.stringify(o)); };
+    const reply = (status, stdout, stderr) => ({ status, stdout, stderr, error: undefined, signal: null });
+    const joined = (args || []).join('\n');
+    if (joined.includes('is_elevated_win')) {
+      return reply(0, process.env.SHIM_ROOT ? '1\n' : '0\n', '');
+    }
+    const markerIdx = (args || []).findIndex((a) => String(a).includes('t3-muse-winreg-v1'));
+    if (markerIdx >= 0) {
+      if (process.env.SHIM_REG_ERROR) return reply(1, '', 'stub winreg error');
+      const action = args[markerIdx + 1];
+      const value = args[markerIdx + 2];
+      if (action === 'query') {
+        return reply(0, JSON.stringify({ value: read().value ?? null }), '');
+      }
+      if (action === 'set') {
+        write({ value });
+        return reply(0, JSON.stringify({ value: read().value }), '');
+      }
+      if (action === 'delete') {
+        if (read().value == null) return reply(0, JSON.stringify({ deleted: false }), '');
+        write({ value: null });
+        return reply(0, JSON.stringify({ deleted: true }), '');
+      }
+      return reply(1, '', 'stub winreg: unexpected action');
+    }
+    if (program === 'reg') return reply(1, '', 'stub reg: unexpected verb');
+    return realSpawnSync(program, args, options);
+  };
+}
 if (process.env.SHIM_NO_PYTHON) {
   const childProcess = require('node:child_process');
   const real = childProcess.spawnSync;
+  const missing = ['/usr/bin/python3', 'python', 'py', 'python3'];
   childProcess.spawnSync = (program, ...rest) =>
-    program === '/usr/bin/python3' ? { status: null, error: new Error('ENOENT') } : real(program, ...rest);
+    missing.includes(program) ? { status: null, error: new Error('ENOENT') } : real(program, ...rest);
 }
 if (process.env.SHIM_FAST_CLOCK) {
   // Every wait gives up 100 times sooner, for the tests of waits that time out.
@@ -180,20 +239,33 @@ class InstallerCase(unittest.TestCase):
         for name, body in (("launchctl", FAKE_LAUNCHCTL), ("xattr", FAKE_XATTR)):
             (stubs / name).write_text(body)
             (stubs / name).chmod(0o755)
-        (stubs / "python3").symlink_to(sys.executable)
+        try:
+            (stubs / "python3").symlink_to(sys.executable)
+        except OSError:
+            pass  # Windows: no python3 stub; T3M_PYTHON selects the real one
         self.preload = self.root / "preload.cjs"
         self.preload.write_text(PRELOAD)
         # The stubs are Python, and the macOS system Python writes its bytecode
         # cache under $HOME/Library/Caches/com.apple.python, which here is the
         # fixture HOME the tests compare.
-        self.env = dict(os.environ, HOME=str(self.home), STUB_STATE=str(self.state),
+        self.env = dict(os.environ, HOME=str(self.home),
+                        USERPROFILE=str(self.home), STUB_STATE=str(self.state),
+                        REG_STUB_FILE=str(self.state / "reg.json"),
                         PATH=f"{stubs}{os.pathsep}{os.environ['PATH']}",
                         PYTHONDONTWRITEBYTECODE="1")
+        # Inherited T3M_* selection must never leak into a fixture; the
+        # Windows tests set the values they need explicitly.
+        for key in [k for k in self.env if k.startswith("T3M_")]:
+            del self.env[key]
 
         # The safety catch: stop here rather than touch a real install.
-        self.assertEqual(shutil.which("launchctl", path=self.env["PATH"]),
-                         str(stubs / "launchctl"))
-        self.assertEqual(shutil.which("xattr", path=self.env["PATH"]), str(stubs / "xattr"))
+        if os.name == "nt":
+            # The preload reg stub is the only registry the tests can reach.
+            self.assertTrue(self.env["REG_STUB_FILE"].startswith(str(self.root)))
+        else:
+            self.assertEqual(shutil.which("launchctl", path=self.env["PATH"]),
+                             str(stubs / "launchctl"))
+            self.assertEqual(shutil.which("xattr", path=self.env["PATH"]), str(stubs / "xattr"))
 
         # Another companion's install on the same Mac, which the CLI must never touch.
         self.other_install = self.home / "other-companion" / "token"
@@ -247,7 +319,8 @@ class InstallerCase(unittest.TestCase):
     def run_cli(self, *args, input="", cli=CLI, **env):
         proc = subprocess.run(
             [NODE, "--require", str(self.preload), str(cli), *args],
-            env={**self.env, **env}, input=input, capture_output=True, text=True, timeout=180)
+            env={**self.env, **env}, input=input, capture_output=True, text=True,
+            encoding="utf-8", errors="replace", timeout=180)
         proc.output = proc.stdout + proc.stderr
         self.assertNotIn(TOKEN, proc.output)
         return proc
@@ -256,8 +329,23 @@ class InstallerCase(unittest.TestCase):
         """Run the CLI with a real terminal as stdin, stdout and stderr.
 
         answer is typed once the prompt shows. A CLI that never exits, as one
-        left holding the terminal would, fails the test.
+        left holding the terminal would, fails the test. Without a pty
+        (Windows), SHIM_TTY fakes isTTY and the answer goes through a pipe.
         """
+        if pty is None:
+            proc = subprocess.Popen(
+                [NODE, "--require", str(self.preload), str(cli), *args],
+                env=dict(self.env, SHIM_TTY="1"), stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            try:
+                out, _ = proc.communicate(input=answer or b"", timeout=180)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+                self.fail("the CLI did not exit")
+            text = out.decode(errors="replace").replace("\r\n", "\n")
+            self.assertNotIn(TOKEN, text)
+            return types.SimpleNamespace(returncode=proc.returncode, output=text)
         master, slave = pty.openpty()
         self.addCleanup(os.close, master)
         proc = subprocess.Popen([NODE, "--require", str(self.preload), str(cli), *args],
@@ -320,9 +408,10 @@ class Refusals(InstallerCase):
     def test_not_a_mac(self):
         proc = self.run_cli("install", SHIM_PLATFORM="linux")
         self.assertEqual(proc.returncode, 1, proc.output)
-        self.assertIn("only runs on macOS", proc.stderr)
+        self.assertIn("only runs on macOS and Windows", proc.stderr)
         self.assertFalse(self.bridge.exists())
 
+    @unittest.skipIf(os.name == "nt", "the macOS system Python path")
     def test_no_python(self):
         proc = self.run_cli("install", SHIM_NO_PYTHON="1")
         self.assertEqual(proc.returncode, 1, proc.output)
@@ -351,6 +440,7 @@ class Refusals(InstallerCase):
         self.assertIn("usage: t3-muse", proc.stdout)
 
 
+@unittest.skipIf(os.name == "nt", "macOS launchd lifecycle tests need POSIX")
 class Install(InstallerCase):
     def assert_placed(self):
         for source, target in (("bridge/bridge.py", self.bridge / "bridge.py"),
@@ -637,6 +727,7 @@ class Install(InstallerCase):
         self.assertEqual(self.launchctl_changes(), [])
 
 
+@unittest.skipIf(os.name == "nt", "macOS launchd lifecycle tests need POSIX")
 class Status(InstallerCase):
     def tree(self):
         return sorted(str(path) for path in self.home.rglob("*"))
@@ -683,6 +774,7 @@ class Status(InstallerCase):
         self.assertEqual(self.inbox(), [])
 
 
+@unittest.skipIf(os.name == "nt", "macOS launchd lifecycle tests need POSIX")
 class Uninstall(InstallerCase):
     def setUp(self):
         super().setUp()
@@ -760,8 +852,12 @@ class Package(InstallerCase):
         self.assertEqual(LIFECYCLE_SCRIPTS & set(manifest.get("scripts", {})), set())
         for key in ("dependencies", "optionalDependencies", "peerDependencies", "bundleDependencies"):
             self.assertNotIn(key, manifest)
-        self.assertTrue(os.access(CLI, os.X_OK))
+        if os.name == "nt":
+            self.assertTrue(CLI.exists())
+        else:
+            self.assertTrue(os.access(CLI, os.X_OK))
 
+    @unittest.skipIf(os.name == "nt", "the packed-tarball flow drives launchd")
     def test_packed_tarball_works_on_its_own(self):
         packed = self.root / "packed"
         packed.mkdir()
@@ -809,6 +905,217 @@ class Package(InstallerCase):
             if time.monotonic() >= deadline:
                 self.fail("packed bridge did not subscribe in log mode")
             time.sleep(0.1)
+
+
+@unittest.skipUnless(os.name == "nt", "Windows installer lifecycle")
+class WindowsInstall(InstallerCase):
+    def setUp(self):
+        super().setUp()
+        self.env.update(SHIM_PLATFORM="win32", T3M_PYTHON=sys.executable)
+        self.addCleanup(self.stop_real_supervisor)
+
+    def stop_real_supervisor(self):
+        script = self.bridge / "win_supervisor.py"
+        if script.exists():
+            proc = subprocess.run(
+                [sys.executable, "-I", "-X", "utf8", str(script), "--stop",
+                 "--base", str(self.bridge)], env=dict(self.env),
+                capture_output=True, text=True, encoding="utf-8",
+                errors="replace", timeout=30)
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+
+    def seed_win(self, *, db=True, server=True, token=True):
+        userdata = self.home / ".t3" / "userdata"
+        userdata.mkdir(parents=True, exist_ok=True)
+        if db:
+            con = sqlite3.connect(userdata / "statev2.sqlite")
+            con.execute("CREATE TABLE threads (id TEXT)")
+            con.commit()
+            con.close()
+        self.server = None
+        if server:
+            self.server = test_t3a.StubT3Server()
+            self.addCleanup(self.server.stop)
+            (userdata / "server-runtime.json").write_text(
+                json.dumps({"host": "127.0.0.1", "port": self.server.port}),
+                encoding="utf-8")
+        if token:
+            self.tools.mkdir(exist_ok=True)
+            self.token_file.write_text(TOKEN + "\n", encoding="utf-8")
+            t3a.restrict_private_path(str(self.token_file), is_dir=False)
+        calls = self.state / "t3-calls"
+        stub = self.home / ".t3" / "bin" / "t3.py"
+        stub.parent.mkdir(parents=True, exist_ok=True)
+        stub.write_text(
+            "import sys\n"
+            f"open({str(calls)!r}, 'a', encoding='utf-8')"
+            ".write(' '.join(sys.argv[1:]) + '\\n')\n"
+            f"print({TOKEN!r})\n", encoding="utf-8")
+        self.env["T3M_T3CLI"] = str(stub)
+
+    def win_exe(self):
+        sibling = Path(sys.executable).with_name("pythonw.exe")
+        return str(sibling if sibling.exists() else Path(sys.executable))
+
+    def reg_value(self):
+        path = Path(self.env["REG_STUB_FILE"])
+        if not path.exists():
+            return None
+        return json.loads(path.read_text(encoding="utf-8")).get("value")
+
+    def assert_placed_win(self):
+        for source, target in (
+                ("bridge/bridge.py", self.bridge / "bridge.py"),
+                ("bridge/notify.py", self.bridge / "notify.py"),
+                ("bridge/win_supervisor.py",
+                 self.bridge / "win_supervisor.py"),
+                ("tools/t3r.py", self.tools / "t3r.py"),
+                ("tools/t3w.py", self.tools / "t3w.py"),
+                ("tools/t3a.py", self.tools / "t3a.py")):
+            self.assertEqual(target.read_bytes(), (REPO / source).read_bytes(),
+                             target)
+        for name in ("inbox", "outbox", "done", "restart-trigger"):
+            self.assertTrue((self.bridge / name).is_dir(), name)
+        for folder in (self.bridge, self.tools):
+            self.assertTrue(t3a.is_private_path(str(folder), is_dir=True),
+                            folder)
+
+    def test_install_status_uninstall(self):
+        self.seed_win()
+        self.no_pending()
+        proc = self.install_ok()
+        self.assert_placed_win()
+        self.assertEqual(
+            self.reg_value(),
+            f'"{self.win_exe()}" "{self.bridge / "win_supervisor.py"}"')
+        self.assertEqual(self.inbox(), [])
+
+        proc = self.run_cli("status")
+        self.assertEqual(proc.returncode, 0, proc.output)
+        self.assertRegex(proc.stdout, r"HKCU Run entry +registered")
+        self.assertRegex(proc.stdout, r"win_supervisor +running")
+        self.assertRegex(proc.stdout, r"bridge-ping +pong")
+        self.assertRegex(proc.stdout, r"win_supervisor\.py +present")
+        self.assertRegex(proc.stdout, r"t3a token file +present")
+
+        proc = self.run_cli("uninstall")
+        self.assertEqual(proc.returncode, 0, proc.output)
+        self.assertIsNone(self.reg_value())
+        self.assertTrue((self.bridge / "bridge.py").exists())
+        self.assertFalse((self.bridge / "supervisor.json").exists())
+        proc = self.run_cli("status")
+        self.assertEqual(proc.returncode, 1, proc.output)
+        self.assertRegex(proc.stdout, r"HKCU Run entry +not registered")
+        self.assertRegex(proc.stdout, r"win_supervisor +stopped")
+
+        proc = self.run_cli("uninstall")
+        self.assertEqual(proc.returncode, 0, proc.output)
+        self.assertIn("was not installed", proc.stdout)
+
+    def test_install_again(self):
+        self.seed_win()
+        self.no_pending()
+        self.install_ok()
+        self.install_ok()
+        self.assertEqual(self.inbox(), [])
+        self.assertIsNotNone(self.reg_value())
+
+    def test_token_prompt_issues_token(self):
+        self.seed_win(token=False)
+        self.no_pending()
+        proc = self.run_on_terminal("install", answer=b"y\r")
+        self.assertEqual(proc.returncode, 0, proc.output)
+        self.assertIn(TOKEN_PROMPT, proc.output)
+        self.assertIn("install complete", proc.output)
+        self.assertEqual(self.token_file.read_text(encoding="utf-8").strip(),
+                         TOKEN)
+        self.assertTrue(t3a.is_private_path(str(self.token_file)))
+        self.assertEqual(len(self.t3_calls()), 1)
+        for arg in t3a.ISSUE_ARGS:
+            self.assertIn(arg, self.t3_calls()[0])
+
+    def test_purge_flow(self):
+        self.seed_win()
+        self.no_pending()
+        self.install_ok()
+        proc = self.run_cli("uninstall", "--purge", input="")
+        self.assertEqual(proc.returncode, 1, proc.output)
+        self.assertTrue(self.bridge.is_dir())
+        self.assertIsNotNone(self.reg_value())
+        proc = self.run_cli("uninstall", "--purge", input="purge\n")
+        self.assertEqual(proc.returncode, 0, proc.output)
+        self.assertFalse(self.bridge.exists())
+        self.assertFalse(self.tools.exists())
+        self.assertIsNone(self.reg_value())
+        self.assertIn("t3.cmd", proc.stdout)
+        self.assertIn("auth session revoke", proc.stdout)
+
+    def test_run_value_too_long_is_refused(self):
+        deep = self.root / ("a" * 50) / ("b" * 50) / ("c" * 50) / "home"
+        deep.mkdir(parents=True)
+        self.home = deep
+        self.bridge = deep / "t3-muse-bridge"
+        self.tools = deep / "t3-muse-tools"
+        self.token_file = self.tools / ".t3a-token"
+        self.env.update(HOME=str(deep), USERPROFILE=str(deep))
+        self.seed_win()
+        self.no_pending()
+        proc = self.run_cli("install")
+        self.assertEqual(proc.returncode, 1, proc.output)
+        self.assertIn("260", proc.stderr)
+        self.assertIsNone(self.reg_value())
+
+    def test_japanese_home_installs_and_round_trips_run_value(self):
+        home = self.root / "日本語 テスト"
+        home.mkdir(parents=True)
+        self.home = home
+        self.bridge = home / "t3-muse-bridge"
+        self.tools = home / "t3-muse-tools"
+        self.token_file = self.tools / ".t3a-token"
+        self.env.update(HOME=str(home), USERPROFILE=str(home))
+        self.seed_win()
+        self.no_pending()
+        self.install_ok()
+        self.assert_placed_win()
+        self.assertEqual(
+            self.reg_value(),
+            f'"{self.win_exe()}" "{self.bridge / "win_supervisor.py"}"')
+        # Python discovery picked the explicit interpreter for a home
+        # whose name is not ASCII, and the folders are private.
+        self.assertTrue(t3a.is_private_path(str(self.bridge), is_dir=True))
+        self.assertTrue(t3a.is_private_path(str(self.tools), is_dir=True))
+        proc = self.run_cli("status")
+        self.assertEqual(proc.returncode, 0, proc.output)
+
+    def test_processing_request_blocks_install(self):
+        inbox = self.bridge / "inbox"
+        inbox.mkdir(parents=True)
+        (inbox / "busy.json.processing").write_text("{}", encoding="utf-8")
+        proc = self.run_cli("install")
+        self.assertEqual(proc.returncode, 1, proc.output)
+        self.assertIn("1 request(s) are waiting", proc.stderr)
+        self.assertFalse((self.bridge / "bridge.py").exists())
+
+    def test_elevated_account_is_refused(self):
+        proc = self.run_cli("install", SHIM_ROOT="1")
+        self.assertEqual(proc.returncode, 1, proc.output)
+        self.assertIn("Do not run t3-muse as Administrator", proc.stderr)
+        self.assertFalse(self.bridge.exists())
+
+    def test_no_python_is_refused(self):
+        proc = self.run_cli("install", SHIM_NO_PYTHON="1", T3M_PYTHON="")
+        self.assertEqual(proc.returncode, 1, proc.output)
+        self.assertIn("Python 3.9 or newer was not found", proc.stderr)
+        self.assertFalse(self.bridge.exists())
+
+    def test_queued_requests_error_is_not_swallowed(self):
+        inbox = self.bridge / "inbox"
+        inbox.mkdir(parents=True)
+        (inbox / "busy.json").write_text("{}", encoding="utf-8")
+        proc = self.run_cli("install", SHIM_QUEUE_EACCES="1")
+        self.assertEqual(proc.returncode, 1, proc.output)
+        self.assertIn("EACCES", proc.stderr)
+        self.assertFalse((self.bridge / "bridge.py").exists())
 
 
 if __name__ == "__main__":

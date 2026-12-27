@@ -4,7 +4,7 @@
 
 チャットでユーザーを案内する。判断が必要になるたびに必ず本人に聞き、回答を待つ。T3 の承認や質問への回答を代わりに決めない。
 
-Mac 側のブリッジ（`notify.py` を含む）、ツール、2 つの LaunchAgent は **npm から t3-muse 2.0.0** を実行して導入する。この手順書と Muse の 4 スキルは **GitHub の同一コミット**から取得する。両者の版は別々に記録する。Gadget SDK の導入とペアリングも別途必須。
+Mac 側のブリッジ（`notify.py` を含む）、ツール、2 つの LaunchAgent は **npm から t3-muse 2.0.0** を実行して導入する。Windows では `@2.0.0` はまだ使えない（macOS 専用）。同じコミットをソースチェックアウトから導入し（`node installer/t3-muse.js install`）、管理者ではなく通常のアカウントで実行して、PATH 上の Python 3.9 以上（または `T3M_PYTHON`）を確認する。Windows のインストーラーは `win_supervisor.py` をユーザー単位の Run キーに登録するため、ブリッジはサインイン時に始まる。この手順書と Muse の 4 スキルは **GitHub の同一コミット**から取得する。両者の版は別々に記録する。Gadget SDK の導入とペアリングも別途必須。
 
 ## 1. 変更前にアクセスを確認する
 
@@ -21,6 +21,8 @@ Mac 側のブリッジ（`notify.py` を含む）、ツール、2 つの LaunchA
   ```
 
   npm/npx 付きの Node.js 24 以上とシステム Python 3.9 以上が必要。Python が動かなければ Apple の Command Line Tools（`xcode-select --install`）を導入し再確認する。最後に `T3 files ready` が出なければデスクトップ版の初期設定を終え、ログインユーザーと T3 のホームを確認する。パスが異なる場合は作業を止める。メールボックスに `env` を渡さない。
+
+Windows（PowerShell）での対応は `node --version`、`python --version`、`Test-Path "$HOME\.t3\bin\t3.cmd"`、`Test-Path "$HOME\.t3\userdata\statev2.sqlite"`。ブリッジとツールのフォルダには非公開の NTFS ACL を付ける（`chmod 0600` はない）。セッション失効には `& "$HOME\.t3\bin\t3.cmd" auth session list` と `& "$HOME\.t3\bin\t3.cmd" auth session revoke <session-id>` を使う。ブリッジの再起動は `restart-trigger` へのファイル作成で行い、停止は `python $HOME\t3-muse-bridge\win_supervisor.py --stop` で行う。`add-project` は `C:\repo` のようなドライブ文字の絶対パスを受け付ける。
 
 ## 2. Muse に Starter を配置する
 
@@ -125,7 +127,7 @@ sudo systemctl is-active musegadget
 sudo musegadget doctor
 ```
 
-Linux を使う場合は Mac 上で `gadget-vm` などの信頼できる SSH エイリアスを設定し、ホスト鍵を照合して非対話ログインを設定する。Mac からブリッジと同じユーザーで試す。
+Linux を使う場合は Mac 上で `gadget-vm` などの信頼できる SSH エイリアスを設定し、ホスト鍵を照合して非対話ログインを設定する。Mac からブリッジと同じユーザーで試す。Windows では同梱の OpenSSH（`ssh.exe`）で同じエイリアスを設定し、Windows からブリッジと同じユーザーで試す。
 
 ```sh
 printf '%s\n' 'Gadget delivery test' |
@@ -139,7 +141,7 @@ printf '%s\n' 'Gadget delivery test' |
 
 スレッドのタイトルを扱ってよいチャットとログを確認する。既存の `project_id` は全手順で維持する。対象を絞るには `t3_project_list` で得た ID を指定する。省略するとユーザー自身が始めたスレッドを含む全プロジェクトが対象になる。
 
-まず `~/t3-muse-bridge/notify.json` をブリッジユーザー所有の非公開ファイル（権限 `0600`）として次の内容で用意する。
+まず `~/t3-muse-bridge/notify.json` をブリッジユーザー所有の非公開ファイル（権限 `0600`、Windows ではその代わりにブリッジユーザー向けの非公開 NTFS ACL）として次の内容で用意する。
 
 ```json
 {"sender":"log"}
@@ -149,6 +151,12 @@ printf '%s\n' 'Gadget delivery test' |
 
 ```sh
 touch "$HOME/t3-muse-bridge/restart-trigger/restart"
+```
+
+Windows（PowerShell）では次で同じトリガーを作る。
+
+```powershell
+New-Item -ItemType File -Force "$HOME\t3-muse-bridge\restart-trigger\restart"
 ```
 
 `~/t3-muse-bridge/bridge.log` に新しく `notify: log enabled` と `notify: subscribed` が出ることを確かめる。ログモードでは Muse は起きない。対象範囲を維持して次のどちらかの実送信用設定に置き換える。Mac では先ほど表示された信頼できる絶対パスに置き換える。JSON 内で `~` や `$HOME` は使わない。

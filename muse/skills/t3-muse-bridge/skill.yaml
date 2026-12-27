@@ -1,5 +1,5 @@
 name: "t3-muse-bridge"
 title: "T3 Muse Bridge"
-description: "Use the allowlisted file mailbox on the user's Mac for bridge-ping, t3r, t3w and t3a. Check Gadget notices against real thread and pending request state, handle replies and maintain the bridge daemon."
+description: "Use the allowlisted file mailbox on the user's machine (macOS or Windows) for bridge-ping, t3r, t3w and t3a. Check Gadget notices against real thread and pending request state, handle replies and maintain the bridge daemon."
 category: "Work and knowledge"
 include_in_prompt: true

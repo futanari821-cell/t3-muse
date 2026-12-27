@@ -27,7 +27,7 @@ Muse must receive a new T3 thread's completion notice in the chosen chat
 and verify the result through the bridge and MCP. Without notifications,
 Muse reports progress only when you ask.
 
-![Muse dispatches work through T3 Connect MCP and uses the paired Mac's file mailbox for local status and approvals. Required Gadget notifications wake Muse, which verifies each notice through the bridge and MCP.](docs/architecture.svg)
+![Muse dispatches work through T3 Connect MCP and uses the paired machine's file mailbox for local status and approvals. Required Gadget notifications wake Muse, which verifies each notice through the bridge and MCP.](docs/architecture.svg)
 
 **Path 1: operations (default).** Muse → your custom MCP connector
 → the T3 Connect relay → the environment's official MCP
@@ -37,8 +37,8 @@ Muse list and read threads. Dispatch also needs permission to start and
 message threads. The grant lasts about 30 days.
 
 **Path 2: file mailbox bridge.** Muse → the file mailbox
-`~/t3-muse-bridge`, through the paired device → the bridge daemon (launchd,
-allowlist only), which runs:
+`~/t3-muse-bridge`, through the paired device → the bridge daemon
+(launchd on macOS, `win_supervisor.py` on Windows; allowlist only), which runs:
 
 - `t3r.py`, which reads `statev2.sqlite` in read-only mode for thread status.
 - `t3a.py`, which relays answers to approvals and questions. It relays only
@@ -71,7 +71,7 @@ notice arrives or you ask for an update. It never polls T3 for progress.
 
 **Gadget delivery.** [Set up the Gadget](docs/gadget-notifications.md#setup-and-verification)
 with your own SDK token, pair it in the Muse phone app and keep
-`musegadget` running. This pairing is separate from pairing your Mac for
+`musegadget` running. This pairing is separate from pairing your machine for
 the mailbox. It gives Muse command and file access as the service account.
 
 - **Linux** is the only platform the [official client](https://github.com/meta/muse-gadget-sdk/blob/main/linux/README.md)
@@ -80,6 +80,9 @@ the mailbox. It gives Muse command and file access as the service account.
 - **macOS** delivery uses the unofficial build from
   [muse-gadget-sdk PR #702](https://github.com/meta/muse-gadget-sdk/pull/702)
   or an existing compatible service.
+- **Windows** has no official or PR client (PR #702 is macOS-only). Use the
+  SSH route above to a Linux host or VM, or a `local` sender only with a
+  separately installed compatible `.exe` (drive-absolute path required).
 
 The bridge listens on T3's loopback WebSocket for new and resolved
 questions and approvals, completions, failures and cancellations.
@@ -96,7 +99,7 @@ request through the bridge and MCP. It stays quiet if nothing has changed.
 
 Key points:
 
-- On the mailbox path, the Mac has no way to actively connect to Muse.
+- On the mailbox path, the machine has no way to actively connect to Muse.
   Muse places and fetches the files through the paired device.
 - The bridge listens on no network port. Mailbox requests are limited to its
   allowlist (`bridge-ping`, the read-only `t3r.py` commands, the
@@ -107,10 +110,11 @@ Key points:
   actually asked Muse to make. Permission approvals go only through
   `t3a.py`. Answers to T3's pending approvals and questions are relayed
   only when the user decided them.
-- The bridge cannot restart itself, so a separate launchd job does it:
-  a file dropped into `~/t3-muse-bridge/restart-trigger` runs
-  `restart-bridge.sh`, which restarts only the bridge job. The bridge
-  gains no `launchctl` rights.
+- The bridge cannot restart itself, so a separate supervisor does it:
+  on macOS a launchd job runs `restart-bridge.sh` for anything dropped
+  into `~/t3-muse-bridge/restart-trigger`; on Windows `win_supervisor.py`
+  watches the same folder itself. Either way only the bridge restarts,
+  and the bridge gains no `launchctl` or service rights.
 
 After CI passes and the user approves the merge, Muse asks the T3 thread
 that opened the pull request to squash merge it. Muse never merges through
@@ -133,15 +137,15 @@ Sync pins `main` or a release tag you specify to one commit and compares
 all four skills against it. It summarizes changes, shows you any possible
 local edits and asks before replacing them. It verifies the installed files
 by SHA-256 and reports each skill as up-to-date, updated or needing your
-decision. The Mac bridge and tools stay as they are.
+decision. The machine bridge and tools stay as they are.
 
 ## Layout
 
 | Path | Contents |
 |---|---|
-| `bridge/` | The always-on Mac bridge (path 2). Receives requests through the file mailbox via the paired device and runs allowlisted commands. Sends Gadget notifications (design notes in `bridge/README.md`) |
-| `tools/` | Our own Mac-side tools, run by the bridge (path 2). `t3r.py` is a minimal read-only reader for T3 Code's state database (`schema` / `health` / `status`). `t3w.py` sends task requests through T3's bundled `t3 thread` CLI when the MCP is unavailable (`start` / `send` / `show` / `list` / `add-project`). `t3a.py` relays the user's answers to T3's pending approvals and questions (`issue-token` / `renew` / `pending` / `answer`) |
-| `installer/`, `package.json` | The npm package `@mzkmnk-labs/t3-muse`: a Node CLI with no dependencies that installs the bridge and tools on the Mac (`install` / `status` / `uninstall`) |
+| `bridge/` | The always-on machine bridge (path 2). Receives requests through the file mailbox via the paired device and runs allowlisted commands. Sends Gadget notifications (design notes in `bridge/README.md`) |
+| `tools/` | Our own machine-side tools, run by the bridge (path 2). `t3r.py` is a minimal read-only reader for T3 Code's state database (`schema` / `health` / `status`). `t3w.py` sends task requests through T3's bundled `t3 thread` CLI when the MCP is unavailable (`start` / `send` / `show` / `list` / `add-project`). `t3a.py` relays the user's answers to T3's pending approvals and questions (`issue-token` / `renew` / `pending` / `answer`) |
+| `installer/`, `package.json` | The npm package `@mzkmnk-labs/t3-muse`: a Node CLI with no dependencies that installs the bridge and tools on the machine (`install` / `status` / `uninstall`) |
 | [`muse/skills/t3-muse-starter/`](muse/skills/t3-muse-starter/SKILL.md) | Guides setup, checks the bridge, MCP connector and all four skills, and verifies Gadget delivery |
 | [`muse/skills/t3-muse-pm/`](muse/skills/t3-muse-pm/SKILL.md) | Manages daily work, checks progress, relays your decisions and requests approved merges |
 | [`muse/skills/t3-muse-bridge/`](muse/skills/t3-muse-bridge/SKILL.md) | Defines mailbox requests and replies, allowed commands, errors and daemon controls |
@@ -153,6 +157,20 @@ The [v2.0.0 installer](https://github.com/mzkmnk-labs/t3-muse/releases/tag/v2.0.
 sets up the Mac bridge (including `notify.py`), its tools and two LaunchAgents.
 Open T3 Code desktop under your own Mac login. With Node.js 24+, npm/npx
 and system Python 3.9+ available, run the command you need without `sudo`.
+
+> **Version note:** `@2.0.0` is macOS-only. Windows support is in the
+> upcoming release; until then, install on Windows from a source checkout
+> (`node installer/t3-muse.js install`). On Windows, run unelevated (never
+> as Administrator) under your normal account, with Python 3.9+ on `PATH`
+> (or `T3M_PYTHON` set). The installer registers `win_supervisor.py` under
+> `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`, so the bridge
+> starts at sign-in (not at boot), and protects the bridge/tools folders
+> with private NTFS ACLs instead of `chmod 0600`. Restart by dropping a
+> file into `restart-trigger` from PowerShell, and stop with
+> `python $HOME\t3-muse-bridge\win_supervisor.py --stop`. Revoke sessions
+> with `& "$HOME\.t3\bin\t3.cmd" auth session list`, then
+> `& "$HOME\.t3\bin\t3.cmd" auth session revoke <session-id>`. Windows
+> `add-project` accepts drive-letter absolute paths such as `C:\repo`.
 
 ```sh
 npx @mzkmnk-labs/t3-muse@2.0.0 install            # place the files, load both LaunchAgents, verify
@@ -166,7 +184,7 @@ The package runs no scripts on `npm install`. The `install` command requires
 mailbox. It doesn't install the Gadget SDK or create `notify.json`.
 
 To finish, send Muse the [setup prompt](#getting-started).
-Muse repeats the checks through your paired Mac, verifies the T3 Connect
+Muse repeats the checks through your paired machine, verifies the T3 Connect
 MCP connection and all four skills, then guides you through Gadget setup.
 A log entry or manual test message alone cannot confirm T3 delivery.
 
@@ -268,11 +286,12 @@ session issued last, because it belongs to the new token.
 
 **Security.**
 
-- The token never leaves the Mac. `t3a.py` only connects to the loopback
+- The token never leaves the machine. `t3a.py` only connects to the loopback
   address and refuses a non-local host in `server-runtime.json`
   (`T3_NOT_LOCAL`).
-- The token is never printed. The CLI's stdout goes straight into a 0600
-  file, the CLI's stderr is discarded, and the token is sent only in the
+- The token is never printed. The CLI's stdout goes straight into a private
+  file (0600 on macOS, a protected ACL on Windows), the CLI's stderr is
+  discarded, and the token is sent only in the
   `Authorization` header, never on a command line or in a URL. It does not
   appear in the mailbox or its `done/` archive.
 - Muse only relays decisions the user made. It does not approve anything

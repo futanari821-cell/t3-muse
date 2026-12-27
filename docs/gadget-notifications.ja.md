@@ -10,8 +10,10 @@
 
 [![チャットでの進捗確認と、T3 の変化を Muse に知らせる必須の Gadget 通知の経路](gadget-notifications.ja.svg)](gadget-notifications.ja.png)
 
-- **チャットでの依頼。** Muse は T3 Connect MCP 経由でスレッドの起動・送信・読み取りを行う。ペアリング済み Mac のファイルメールボックスでローカルの状態と保留中の依頼を取得し、回答を中継する。代替ツールもここにある。回答や承認の判断は人だけが行う。
-- **Gadget 通知。** Mac のブリッジが T3 のローカル WebSocket を購読し、Mac 上または SSH 経由で `musegadget send-user-msg` を実行する。ログモードは試運転用。送信先のチャットで実際の受信を確認する。
+この図は Mac/Linux 経路を示している。Windows には公式・PR のクライアントがなく（PR #702 は macOS 専用）、Windows 同梱の OpenSSH（`ssh.exe`）で Bluetooth LE を持つ Linux ホスト・VM へ送る SSH 経路を使うか、別途導入した互換 `.exe` があれば `local` 送信を使う。
+
+- **チャットでの依頼。** Muse は T3 Connect MCP 経由でスレッドの起動・送信・読み取りを行う。ペアリング済みのマシンのファイルメールボックスでローカルの状態と保留中の依頼を取得し、回答を中継する。代替ツールもここにある。回答や承認の判断は人だけが行う。
+- **Gadget 通知。** マシンのブリッジが T3 のローカル WebSocket を購読し、マシン上または SSH 経由で `musegadget send-user-msg` を実行する。ログモードは試運転用。送信先のチャットで実際の受信を確認する。
 - **検証。** どちらの経路でもプロジェクトごとに同じスレッド・依頼の記録を使う。MCP だけに現れる質問があり、イベントを見逃すこともある。状態確認のたびに、待機表示がなくても `t3a pending` を読み、MCP の `t3_pending_request` で質問の一覧と各質問の内容を取得する。両経路の結果を `request_id` で照合し、確認が不完全な場合は報告済み ID を保持する。
 
 ## 通知対象を選ぶ
@@ -96,7 +98,7 @@ sudo systemctl is-active musegadget
 sudo musegadget doctor
 ```
 
-続いて Mac 側で `gadget-vm` などの SSH エイリアスを設定する。ホスト鍵を Linux 側と照合し、ブリッジユーザーが鍵認証で非対話ログインできるようにする。Mac からブリッジと同じリモートコマンドと標準入力で試す。
+続いて Mac 側で `gadget-vm` などの SSH エイリアスを設定する。ホスト鍵を Linux 側と照合し、ブリッジユーザーが鍵認証で非対話ログインできるようにする。Mac からブリッジと同じリモートコマンドと標準入力で試す。Windows では同梱の OpenSSH クライアントで同じエイリアスを設定し、Windows からブリッジと同じユーザーで試す。
 
 ```sh
 printf '%s\n' 'Gadget delivery test' |
@@ -106,9 +108,9 @@ printf '%s\n' 'Gadget delivery test' |
 
 指定した Muse チャットに **Gadget delivery test** が届くことを確認してから進む。常駐サービスの稼働確認だけでは到達を確認できない。
 
-### 5. Mac のブリッジを設定する
+### 5. ブリッジを設定する
 
-**タイトルを記録・送信する前に** 対象範囲と送信先チャットを確認する。`~/t3-muse-bridge/notify.json` は UTF-8 の非公開の通常ファイル（権限 `0600`、16 KiB 以下、キーの重複なし）にする。ファイルとブリッジのディレクトリはデーモン実行ユーザーの所有とし、シンボリックリンクとグループ・他人の書き込みを認めない。既存の `project_id` は **以下のすべての例** で維持する。省略すると全プロジェクトが対象になる。
+**タイトルを記録・送信する前に** 対象範囲と送信先チャットを確認する。`~/t3-muse-bridge/notify.json` は UTF-8 の非公開の通常ファイル（権限 `0600`、Windows ではその代わりにブリッジユーザー向けの非公開 NTFS ACL、16 KiB 以下、キーの重複なし）にする。ファイルとブリッジのディレクトリはデーモン実行ユーザーの所有とし、シンボリックリンクとグループ・他人の書き込みを認めない。既存の `project_id` は **以下のすべての例** で維持する。省略すると全プロジェクトが対象になる。
 
 まずログモードで試す。ここだけなら Gadget も SDK トークンも不要。`bridge.log` に記録するだけで Muse は起きない。
 
@@ -120,6 +122,12 @@ printf '%s\n' 'Gadget delivery test' |
 
 ```sh
 touch "$HOME/t3-muse-bridge/restart-trigger/restart"
+```
+
+Windows（PowerShell）では次で同じトリガーを作る。
+
+```powershell
+New-Item -ItemType File -Force "$HOME\t3-muse-bridge\restart-trigger\restart"
 ```
 
 `~/t3-muse-bridge/bridge.log` に新しく `notify: log enabled`、`notify: all projects` または `notify: single project`、続いて `notify: subscribed` が出ることを確認する。テストイベントがあれば各 1 回だけ記録されることを確認する。保留中の質問がなくても実際の配信テストに進む。

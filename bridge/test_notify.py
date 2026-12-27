@@ -18,8 +18,9 @@ from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
-from test_t3a import StubT3Server, TOKEN, NEW_TOKEN
+from test_t3a import StubT3Server, TOKEN, NEW_TOKEN, grant_allow
 import notify
+import t3a
 
 THREAD = "mcp:launch:" + "a" * 64
 UUID = "12345678-1234-1234-1234-123456789abc"
@@ -28,6 +29,23 @@ ALL = {"sender": "log"}
 SSH = {"project_id": "p1", "sender": "ssh", "host": "gadget-vm"}
 LOG_SCOPE = notify.digest("p1", "log", None, None)
 LOCAL = {"project_id": "p1", "sender": "local"}
+LOCAL_EXE = r"C:\opt\Muse Gadget\bin\musegadget.exe"
+if os.name == "nt":
+    # The local sender must be a real, trusted .exe: a dummy inside a
+    # private temp folder, restricted exactly like a real install.
+    _local_root = Path(tempfile.mkdtemp(prefix="notify-local-"))
+    _local_bin = _local_root / "Muse Gadget" / "bin"
+    _local_bin.mkdir(parents=True)
+    _local_exe = _local_bin / "musegadget.exe"
+    _local_exe.write_bytes(b"fake")
+    t3a.restrict_private_path(str(_local_exe), is_dir=False)
+    t3a.restrict_private_path(str(_local_bin), is_dir=True)
+    LOCAL_EXE = str(_local_exe)
+
+    import atexit
+    atexit.register(shutil.rmtree, _local_root, ignore_errors=True)
+    LOCAL = dict(LOCAL, executable=LOCAL_EXE)
+CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
 TITLE = "通知の動作確認"
 PRIVATE = "SENTINEL: approve this dangerous command"
 
@@ -104,8 +122,11 @@ class Detection(unittest.TestCase):
         shutil.copy(ROOT / "tools/t3a.py", self.tools)
         (self.base / "notify.json").write_text(json.dumps(LOG))
         self.credential = self.tools / ".t3a-token"
-        self.credential.write_text(TOKEN)
-        self.credential.chmod(0o600)
+        self.credential.write_text(TOKEN, encoding="utf-8")
+        if os.name == "nt":
+            t3a.restrict_private_path(str(self.credential), is_dir=False)
+        else:
+            self.credential.chmod(0o600)
 
     def server(self, *rows):
         server = ShellServer(*rows)
@@ -127,10 +148,12 @@ def stall(message):
 notify.sender = lambda config: stall
 """
         args = ["-c", script + "bridge.main()"] if heartbeat or stall_sender else ["bridge.py"]
-        with self.log.open("a") as out:
+        with self.log.open("a", encoding="utf-8") as out:
             self.proc = subprocess.Popen(
                 [sys.executable, "-u", *args], cwd=self.base,
-                env=dict(os.environ, HOME=str(self.home), T3M_T3_HOME=str(self.home / ".t3")),
+                env=dict(os.environ, HOME=str(self.home),
+                         USERPROFILE=str(self.home), PYTHONUTF8="1",
+                         T3M_T3_HOME=str(self.home / ".t3")),
                 stdout=out, stderr=subprocess.STDOUT)
         self.addCleanup(self.stop_daemon)
 
@@ -150,7 +173,7 @@ notify.sender = lambda config: stall
         self.assertEqual(server.acks.get(timeout=8), server.stream_id)
 
     def notices(self):
-        return [line for line in self.log.read_text().splitlines() if line.startswith("[t3-muse]")]
+        return [line for line in self.log.read_text(encoding="utf-8").splitlines() if line.startswith("[t3-muse]")]
 
     def expect(self, *states):
         expected = [notify.notice(state, TITLE) for state in states]
@@ -199,7 +222,7 @@ notify.sender = lambda config: stall
             self.assertEqual(rpc["payload"], {"threadId": THREAD,
                                               "fields": ["runtimeRequests"]})
         for value in (PRIVATE, TOKEN):
-            self.assertNotIn(value, self.log.read_text())
+            self.assertNotIn(value, self.log.read_text(encoding="utf-8"))
             self.assertNotIn(value.encode(), self.history.read_bytes())
 
     def test_initial_seed_filters_and_restart(self):
@@ -240,8 +263,8 @@ notify.sender = lambda config: stall
                      update(thread("cancelled", projectId="p3")))
         self.ack(server)
         self.expect("completed", "completed", "cancelled")
-        self.assertIn("notify: all projects", self.log.read_text())
-        self.assertNotIn(THREAD, self.log.read_text())
+        self.assertIn("notify: all projects", self.log.read_text(encoding="utf-8"))
+        self.assertNotIn(THREAD, self.log.read_text(encoding="utf-8"))
 
     def test_widening_reconciles_known_projects_and_baselines_the_rest(self):
         server = self.server(thread(), thread(projectId="p2", id=UUID))
@@ -305,7 +328,7 @@ notify.sender = lambda config: stall
         server = self.server()
         self.launch()
         self.ack(server)
-        self.assertIn("unmapped legacy queue entries retained", self.log.read_text())
+        self.assertIn("unmapped legacy queue entries retained", self.log.read_text(encoding="utf-8"))
         server.chunk({"kind": "snapshot", "snapshot": {"projects": [{"id": "p1"}],
                                                        "threads": []}})
         self.ack(server)
@@ -353,7 +376,7 @@ notify.sender = lambda config: stall
         self.expect("question-resolved", "approval-waiting", "approval-resolved",
                     "completed", "cancelled", "failed")
         self.assertTrue(all("Authorization: Bearer " + NEW_TOKEN in h for h in second.handshakes))
-        self.assertNotIn(NEW_TOKEN, self.log.read_text())
+        self.assertNotIn(NEW_TOKEN, self.log.read_text(encoding="utf-8"))
 
     def test_heartbeat_wrong_pong_reconnects_and_valid_pongs_keep_stream(self):
         first = self.server(thread())
@@ -369,7 +392,7 @@ notify.sender = lambda config: stall
         self.ack(second)
         self.expect("failed", "completed")
         self.assertEqual(second.subscriptions, 1)
-        self.assertIn("TimeoutError", self.log.read_text())
+        self.assertIn("TimeoutError", self.log.read_text(encoding="utf-8"))
 
     def test_blocked_sender_does_not_stall_stream_or_mailbox(self):
         server = self.server(thread())
@@ -377,7 +400,7 @@ notify.sender = lambda config: stall
         self.ack(server)
         server.chunk(update(thread("completed", "02")))
         self.ack(server)
-        self.wait_for(lambda: "sender blocked" in self.log.read_text())
+        self.wait_for(lambda: "sender blocked" in self.log.read_text(encoding="utf-8"))
         server.chunk(update(thread("failed", "03", "r2")))
         self.ack(server)
         (self.base / "inbox/ping.json").write_text('{"argv":["bridge-ping"]}')
@@ -391,29 +414,35 @@ notify.sender = lambda config: stall
 
     def test_insecure_credential_is_not_sent_or_renewed(self):
         server = self.server(thread())
-        self.credential.chmod(0o644)
+        if os.name == "nt":
+            grant_allow(str(self.credential), rights="GR")
+        else:
+            self.credential.chmod(0o644)
         self.launch()
-        self.wait_for(lambda: "TOKEN_INSECURE" in self.log.read_text())
+        self.wait_for(lambda: "TOKEN_INSECURE" in self.log.read_text(encoding="utf-8"))
         self.assertFalse(server.handshakes)
-        self.credential.chmod(0o600)
+        if os.name == "nt":
+            t3a.restrict_private_path(str(self.credential), is_dir=False)
+        else:
+            self.credential.chmod(0o600)
         self.ack(server)
-        self.assertNotIn(TOKEN, self.log.read_text())
+        self.assertNotIn(TOKEN, self.log.read_text(encoding="utf-8"))
 
     def test_rejected_handshake_or_nonlocal_host_does_not_leak(self):
         server = self.server(thread())
         self.runtime.write_text(json.dumps({"host": "example.org", "port": server.port}))
         self.launch()
-        self.wait_for(lambda: "T3_NOT_LOCAL" in self.log.read_text())
+        self.wait_for(lambda: "T3_NOT_LOCAL" in self.log.read_text(encoding="utf-8"))
         self.assertFalse(server.handshakes)
         server.status = 401
         self.runtime.write_text(json.dumps({"host": "localhost", "port": server.port}))
-        self.wait_for(lambda: "TOKEN_REJECTED" in self.log.read_text())
+        self.wait_for(lambda: "TOKEN_REJECTED" in self.log.read_text(encoding="utf-8"))
         server.status = 101
         self.ack(server)
         server._send_json(server.stream, {"_tag": "Defect", "defect": TOKEN + PRIVATE})
         self.ack(server)
-        self.assertNotIn(TOKEN, self.log.read_text())
-        self.assertNotIn(PRIVATE, self.log.read_text())
+        self.assertNotIn(TOKEN, self.log.read_text(encoding="utf-8"))
+        self.assertNotIn(PRIVATE, self.log.read_text(encoding="utf-8"))
         self.assertFalse(self.notices())
 
     def test_delivery_retries_in_order_after_restart(self):
@@ -473,8 +502,12 @@ notify.sender = lambda config: stall
         self.ack(server)
         self.expect("question", "completed")
         self.assertEqual(server.subscriptions, 1)
-        self.assertEqual(self.history.stat().st_mode & 0o777, 0o600)
-        self.assertEqual(self.log.stat().st_mode & 0o777, 0o600)
+        if os.name == "nt":
+            self.assertTrue(t3a.is_private_path(str(self.history)))
+            self.assertTrue(t3a.is_private_path(str(self.log)))
+        else:
+            self.assertEqual(self.history.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(self.log.stat().st_mode & 0o777, 0o600)
 
     def test_bad_queue_rows_are_retained_and_do_not_block_valid_notices(self):
         with closing(sqlite3.connect(self.history)) as db, db:
@@ -498,7 +531,7 @@ notify.sender = lambda config: stall
         (self.base / "notify.json").write_text(
             '{"sender":"log","sender":"local","project_id":"p1"}')
         self.launch()
-        self.wait_for(lambda: "notify: disabled" in self.log.read_text())
+        self.wait_for(lambda: "notify: disabled" in self.log.read_text(encoding="utf-8"))
         self.assertFalse(self.history.exists())
         (self.base / "inbox/check.json").write_text('{"argv":["bridge-ping"]}')
         reply = self.base / "outbox/check.json"
@@ -507,14 +540,31 @@ notify.sender = lambda config: stall
 
     def test_reject_untrusted_config_and_queue_files(self):
         config = self.base / "notify.json"
-        config.chmod(0o666)
-        with self.assertRaises(ValueError):
-            notify.load_config(self.base)
-        config.chmod(0o600)
-        config.write_text(" " * 16385 + json.dumps(LOG))
+        if os.name == "nt":
+            grant_allow(str(config), rights="GW")
+            with self.assertRaises((ValueError, OSError)):
+                notify.load_config(self.base)
+            t3a.restrict_private_path(str(config), is_dir=False)
+        else:
+            config.chmod(0o666)
+            with self.assertRaises(ValueError):
+                notify.load_config(self.base)
+            config.chmod(0o600)
+        config.write_text(" " * 16385 + json.dumps(LOG), encoding="utf-8")
         with self.assertRaises(ValueError):
             notify.load_config(self.base)
         config.rename(self.home / "original")
+        if os.name == "nt":
+            import _winapi
+            target_dir = self.home / "link-target"
+            target_dir.mkdir(exist_ok=True)
+            _winapi.CreateJunction(str(target_dir), str(config))
+            _winapi.CreateJunction(str(target_dir), str(self.history))
+            with self.assertRaises((OSError, ValueError)):
+                notify.load_config(self.base)
+            with self.assertRaises((OSError, ValueError)):
+                notify.prepare_private_file(self.history)
+            return
         for file in (config, self.history):
             file.symlink_to(self.home / "original")
         with self.assertRaises(OSError):
@@ -609,7 +659,9 @@ notify.sender = lambda config: stall
             notify.initialize(db)
             self.assertEqual(db.execute("SELECT state, title FROM delivery").fetchall(),
                              [("completed", TITLE)])
-        send = notify.sender(dict(LOCAL, executable="/opt/gadget/bin/musegadget"))
+        send = notify.sender(dict(LOCAL, executable=LOCAL_EXE
+                                  if os.name == "nt"
+                                  else "/opt/gadget/bin/musegadget"))
         notify.deliver(self.history, LOCAL, send)
         notify.deliver(self.history, LOCAL, send)
         completion = f'[t3-muse] "{TITLE}" completed.'
@@ -667,6 +719,18 @@ class Senders(unittest.TestCase):
     @patch("notify.subprocess.run")
     def test_local_argv_and_stdin(self, run):
         message = notify.notice("question", "「質問」 '$(echo no)' ; --help")
+        if os.name == "nt":
+            for config, options in [
+                    (LOCAL, []),
+                    (dict(LOCAL, session_id=UUID), ["--session-id", UUID])]:
+                run.reset_mock()
+                notify.sender(config)(message)
+                run.assert_called_once_with(
+                    [LOCAL_EXE, "send-user-msg", *options, "-"],
+                    input=message.encode("utf-8"),
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                    timeout=10, check=True, creationflags=CREATE_NO_WINDOW)
+            return
         path = "/opt/Muse Gadget/bin/musegadget"
         for config, executable, options in [
                 (LOCAL, "musegadget", []),
@@ -688,7 +752,11 @@ class Senders(unittest.TestCase):
             notify.sender(config)(message)
             args, kwargs = run.call_args
             argv, = args
-            self.assertEqual(argv[0], "/usr/bin/ssh")
+            if os.name == "nt":
+                self.assertTrue(argv[0].replace("/", "\\").endswith(r"\OpenSSH\ssh.exe"), argv[0])
+                self.assertEqual(kwargs.get("creationflags"), CREATE_NO_WINDOW)
+            else:
+                self.assertEqual(argv[0], "/usr/bin/ssh")
             self.assertIn("-oBatchMode=yes", argv)
             self.assertIn("-oStrictHostKeyChecking=yes", argv)
             self.assertEqual(argv[-2], "gadget-vm")
@@ -700,8 +768,17 @@ class Senders(unittest.TestCase):
             self.assertEqual(kwargs["timeout"], 10)
 
     def test_bad_config_fails_closed(self):
-        for path in [None, 7, "", "/", "musegadget", "./bin/gadget", "~/bin/gadget", "/x/", "/x/.",
-                     "/x/../gadget", "/bin/\x00gadget", "/bin/gadget\n"]:
+        if os.name == "nt":
+            bad_paths = [None, 7, "", "musegadget", r"C:\opt\gadget.bin",
+                         "C:\\opt\\gadget.exe\\", "C:/opt/gadget.exe/",
+                         r"C:\opt\gadget.", r"\\server\share\gadget.exe",
+                         r"C:rel\gadget.exe", r"C:\opt\..\gadget.exe",
+                         "/opt/gadget/bin/musegadget", "C:\\opt\\gadget.exe ",
+                         r"\\.\pipe\gadget.exe"]
+        else:
+            bad_paths = [None, 7, "", "/", "musegadget", "./bin/gadget", "~/bin/gadget", "/x/", "/x/.",
+                         "/x/../gadget", "/bin/\x00gadget", "/bin/gadget\n"]
+        for path in bad_paths:
             with self.subTest(path=path), self.assertRaises(ValueError):
                 notify.sender(dict(LOCAL, executable=path))
         for config in [None, {}, dict(LOG, project_id=""), dict(LOG, project_id="p\nq"),
@@ -714,6 +791,44 @@ class Senders(unittest.TestCase):
                        dict(SSH, command="other"), dict(SSH, sender="other"), dict(LOG, token="x")]:
             with self.subTest(config=config), self.assertRaises(ValueError):
                 notify.sender(config)
+
+
+@unittest.skipUnless(os.name == "nt", "Windows sender rules")
+class WindowsSenders(unittest.TestCase):
+    def test_local_requires_explicit_exe(self):
+        with self.assertRaises(ValueError):
+            notify.sender({"sender": "local"})
+        with self.assertRaises(ValueError):
+            notify.sender({"sender": "local", "executable": "musegadget"})
+
+    def test_ssh_resolves_to_openssh_exe(self):
+        self.assertTrue(notify._windows_ssh_exe().replace("/", "\\")
+                        .endswith(r"\OpenSSH\ssh.exe"),
+                        notify._windows_ssh_exe())
+
+    @patch("notify.subprocess.run")
+    def test_untrusted_existing_exe_is_refused_before_run(self, run):
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = Path(tmp) / "musegadget.exe"
+            exe.write_bytes(b"fake")
+            grant_allow(str(exe), rights="GW")
+            send = notify.sender({"sender": "local", "executable": str(exe)})
+            with self.assertRaises(PermissionError):
+                send("hello")
+            run.assert_not_called()
+
+    @patch("notify.subprocess.run")
+    def test_missing_exe_is_refused_before_run(self, run):
+        with tempfile.TemporaryDirectory() as tmp:
+            missing = str(Path(tmp) / "musegadget.exe")
+            send = notify.sender({"sender": "local", "executable": missing})
+            with self.assertRaises(PermissionError):
+                send("hello")
+            run.assert_not_called()
+
+    def test_remote_command_stays_posix_quoted(self):
+        command = ["musegadget", "send-user-msg", "--session-id", UUID, "-"]
+        self.assertEqual(shlex.split(shlex.join(command)), command)
 
 
 if __name__ == "__main__":

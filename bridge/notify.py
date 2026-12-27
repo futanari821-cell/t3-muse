@@ -71,8 +71,22 @@ def _owned(info):
     return info.st_uid == os.getuid() and not info.st_mode & 0o022
 
 
+_WIN = os.name == "nt"
+_CREATE_NO_WINDOW = 0x08000000
+
+
 def load_config(base):
     # This file selects an executable. Require control by the daemon user.
+    if _WIN:
+        if not t3a.is_trusted_path(str(base), is_dir=True):
+            raise ValueError("unsafe bridge directory")
+        fd = t3a.open_checked_win(str(base / "notify.json"),
+                                  require_private=False)
+        with os.fdopen(fd, "rb") as f:
+            data = f.read(16385)
+        if len(data) > 16384:
+            raise ValueError("notification settings too large")
+        return json.loads(data.decode("utf-8"), object_pairs_hook=_unique_keys)
     directory = base.lstat()
     if not stat.S_ISDIR(directory.st_mode) or not _owned(directory):
         raise ValueError("unsafe bridge directory")
@@ -89,6 +103,25 @@ def load_config(base):
 
 def prepare_private_file(path):
     # Restrict older files before the first titled notice is written.
+    if _WIN:
+        target = str(path)
+        try:
+            fd = t3a.open_checked_win(
+                target, require_private=True, create_new_private=True,
+                access=t3a._WIN_GENERIC_READ | t3a._WIN_GENERIC_WRITE)
+        except FileExistsError:
+            pass
+        else:
+            os.close(fd)
+            return
+        info = os.lstat(target)
+        if getattr(info, "st_file_attributes", 0) & 0x400 \
+                or not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise OSError("unsafe notification file")
+        t3a.restrict_private_path(target, is_dir=False)
+        if not t3a.is_private_path(target, is_dir=False):
+            raise ValueError("unsafe notification file")
+        return
     fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
     try:
         info = os.fstat(fd)
@@ -97,6 +130,44 @@ def prepare_private_file(path):
         os.fchmod(fd, 0o600)
     finally:
         os.close(fd)
+
+
+def _windows_ssh_exe():
+    """Windows' bundled OpenSSH client (<System32>\\OpenSSH\\ssh.exe)."""
+    import ctypes
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.GetSystemDirectoryW.argtypes = [ctypes.c_wchar_p, ctypes.c_uint]
+    kernel32.GetSystemDirectoryW.restype = ctypes.c_uint
+    kernel32.GetWindowsDirectoryW.argtypes = [ctypes.c_wchar_p, ctypes.c_uint]
+    kernel32.GetWindowsDirectoryW.restype = ctypes.c_uint
+    sys_buf = ctypes.create_unicode_buffer(32768)
+    system_dir = sys_buf.value
+    kernel32.GetSystemDirectoryW(sys_buf, len(sys_buf))
+    system_dir = sys_buf.value
+    win_buf = ctypes.create_unicode_buffer(32768)
+    kernel32.GetWindowsDirectoryW(win_buf, len(win_buf))
+    windows_dir = win_buf.value
+    candidates = []
+    if windows_dir:
+        # 32-bit Python on 64-bit Windows is redirected away from System32;
+        # Sysnative reaches the real one.
+        candidates.append(os.path.join(windows_dir, "Sysnative", "OpenSSH",
+                                       "ssh.exe"))
+        candidates.append(os.path.join(windows_dir, "System32", "OpenSSH",
+                                       "ssh.exe"))
+    if system_dir:
+        candidates.append(os.path.join(system_dir, "OpenSSH", "ssh.exe"))
+    for candidate in candidates:
+        if os.path.exists(candidate):
+            return candidate
+    raise FileNotFoundError("Windows OpenSSH client (ssh.exe) not found")
+
+
+def _valid_local_executable_win(executable):
+    return (isinstance(executable, str) and executable.isprintable()
+            and t3a.is_drive_abs_path(executable)
+            and not executable.endswith(("\\", "/", ".", " "))
+            and executable.lower().endswith(".exe"))
 
 
 def sender(config):
@@ -111,12 +182,19 @@ def sender(config):
     mode = config.get("sender")
     keys = {"sender", "project_id", "session_id"}
     if mode == "local" and set(config) <= keys | {"executable"}:
-        executable = config.get("executable", "musegadget")
-        if "executable" in config and (
-                not isinstance(executable, str) or not executable.isprintable()
-                or not Path(executable).is_absolute() or executable.endswith(("/", "/."))
-                or ".." in Path(executable).parts):
-            raise ValueError("expected an absolute musegadget executable path")
+        if _WIN:
+            # CreateProcess would search the current directory for a bare
+            # name, so an explicit drive-absolute .exe path is required.
+            executable = config.get("executable")
+            if not _valid_local_executable_win(executable):
+                raise ValueError("expected an absolute musegadget executable path")
+        else:
+            executable = config.get("executable", "musegadget")
+            if "executable" in config and (
+                    not isinstance(executable, str) or not executable.isprintable()
+                    or not Path(executable).is_absolute() or executable.endswith(("/", "/."))
+                    or ".." in Path(executable).parts):
+                raise ValueError("expected an absolute musegadget executable path")
     elif mode == "ssh" and set(config) <= keys | {"host"}:
         host = config.get("host")
         if not isinstance(host, str) or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,252}", host):
@@ -134,12 +212,21 @@ def sender(config):
     # '-' reads stdin. Keep titles out of both argv and the remote login shell.
     command.append("-")
     if mode == "ssh":
-        command = ["/usr/bin/ssh", "-T", "-oBatchMode=yes", "-oStrictHostKeyChecking=yes",
+        ssh_exe = _windows_ssh_exe() if _WIN else "/usr/bin/ssh"
+        command = [ssh_exe, "-T", "-oBatchMode=yes", "-oStrictHostKeyChecking=yes",
                    "-oClearAllForwardings=yes", "-oForwardAgent=no", host, shlex.join(command)]
 
     def send(message):
+        if _WIN and mode == "local" and (
+                not t3a.is_trusted_path(executable)
+                or not t3a.is_trusted_path(os.path.dirname(executable),
+                                           is_dir=True)):
+            raise PermissionError("untrusted sender executable")
+        kwargs = {}
+        if _WIN:
+            kwargs["creationflags"] = _CREATE_NO_WINDOW
         subprocess.run(command, input=message.encode("utf-8"), stdout=subprocess.DEVNULL,
-                       stderr=subprocess.DEVNULL, timeout=10, check=True)
+                       stderr=subprocess.DEVNULL, timeout=10, check=True, **kwargs)
 
     return send
 

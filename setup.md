@@ -6,7 +6,12 @@ Guide the user in chat. Ask for each decision separately and wait for it.
 Never decide an approval or answer a T3 question for them.
 
 Use **t3-muse 2.0.0 from npm** for the Mac bridge, including `notify.py`, its tools
-and two LaunchAgents. Use **one GitHub commit** for this guide and all
+and two LaunchAgents. On Windows, `@2.0.0` is not usable yet (it is
+macOS-only): use the same commit from a source checkout instead
+(`node installer/t3-muse.js install`), run unelevated under the user's
+normal account, and confirm Python 3.9+ on `PATH` (or `T3M_PYTHON`).
+The Windows installer registers `win_supervisor.py` in the per-user Run
+key, so the bridge starts at sign-in. Use **one GitHub commit** for this guide and all
 four Muse skills. Record both versions separately. The Gadget SDK and
 pairing are a separate, required step.
 
@@ -45,6 +50,16 @@ pairing are a separate, required step.
   and recheck. If the last line doesn't print `T3 files ready`, finish
   desktop startup and check the account and T3 home. Stop on a path
   mismatch. Never pass `env` through the mailbox.
+
+  On Windows (PowerShell), the equivalents are `node --version`,
+  `python --version`, `Test-Path "$HOME\.t3\bin\t3.cmd"`, and
+  `Test-Path "$HOME\.t3\userdata\statev2.sqlite"`. The bridge and tools
+  folders carry private NTFS ACLs (there is no `chmod 0600`); session
+  revocation uses `& "$HOME\.t3\bin\t3.cmd" auth session list` and
+  `& "$HOME\.t3\bin\t3.cmd" auth session revoke <session-id>`. Restart
+  the bridge by creating a file under `restart-trigger`; stop it with
+  `python $HOME\t3-muse-bridge\win_supervisor.py --stop`. `add-project`
+  accepts drive-letter absolute paths such as `C:\repo`.
 
 ## 2. Install Starter in Muse
 
@@ -238,6 +253,8 @@ sudo musegadget doctor
 
 For this route, set up a trusted SSH alias such as `gadget-vm` on the Mac,
 verify the host key and configure noninteractive login. Test from the Mac as the bridge user.
+On Windows, configure the same alias for the bundled OpenSSH client (`ssh.exe`)
+and test it from Windows as the bridge user.
 
 ```sh
 printf '%s\n' 'Gadget delivery test' |
@@ -255,7 +272,8 @@ an ID from `t3_project_list`.
 Omission covers all projects, including threads the user starts.
 
 Start with this private file at `~/t3-muse-bridge/notify.json` (mode
-`0600`, owned by the bridge user).
+`0600`, owned by the bridge user; on Windows, a private NTFS ACL for the
+bridge user instead of `0600`).
 
 ```json
 {"sender":"log"}
@@ -266,6 +284,12 @@ Pause mailbox submissions. Before **each** restart, confirm
 
 ```sh
 touch "$HOME/t3-muse-bridge/restart-trigger/restart"
+```
+
+On Windows (PowerShell), create the same trigger with:
+
+```powershell
+New-Item -ItemType File -Force "$HOME\t3-muse-bridge\restart-trigger\restart"
 ```
 
 Check `~/t3-muse-bridge/bridge.log` for fresh `notify: log enabled` and

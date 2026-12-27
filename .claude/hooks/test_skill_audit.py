@@ -524,8 +524,10 @@ class CommandLineTests(RepoTestCase):
                 payload = {"stop_hook_active": False}
             with self.subTest(event=event, command=handler["command"]):
                 result = subprocess.run(
-                    handler["command"], shell=True, cwd=self.root, env=env,
+                    shell_command(handler["command"], env), shell=True,
+                    cwd=self.root, env=env,
                     input=json.dumps(payload), capture_output=True, text=True,
+                    encoding="utf-8", errors="replace",
                 )
                 self.assertIn("tools/t3w.py", self.context(result, event))
 
@@ -534,6 +536,29 @@ class CommandLineTests(RepoTestCase):
         self.git("update-ref", "-d", "refs/remotes/origin/main")
         self.assert_silent_success(self.run_post_tool("git commit -m x"))
         self.assert_silent_success(self.run_stop())
+
+
+def shell_command(command, env):
+    """The registered hook command as this platform's shell runs it.
+
+    settings.json is written for a POSIX shell: it invokes `python3`,
+    expands $CLAUDE_PROJECT_DIR and ends with `|| true`. On Windows
+    shell=True means cmd.exe, which expands neither the variable nor
+    `true`, and `python3` may be the Microsoft Store alias. Translate
+    those three spellings to their cmd.exe equivalents (the real
+    interpreter, the literal project dir, `|| exit 0`) so the test
+    still executes the registered command's exact spelling otherwise.
+    """
+    if os.name != "nt":
+        return command
+    translated = command
+    if translated.startswith("python3 "):
+        translated = f'"{sys.executable}" ' + translated[len("python3 "):]
+    translated = translated.replace("$CLAUDE_PROJECT_DIR",
+                                     env.get("CLAUDE_PROJECT_DIR", ""))
+    if translated.endswith("|| true"):
+        translated = translated[: -len("|| true")] + "|| exit 0"
+    return translated
 
 
 def registered_handlers():
@@ -611,8 +636,10 @@ class SettingsTests(unittest.TestCase):
             for event, handler in self.handlers:
                 with self.subTest(event=event, command=handler["command"]):
                     result = subprocess.run(
-                        handler["command"], shell=True, env=env, input="{}",
+                        shell_command(handler["command"], env), shell=True,
+                        env=env, input="{}",
                         capture_output=True, text=True,
+                        encoding="utf-8", errors="replace",
                     )
                     self.assertEqual(result.returncode, 0)
                     self.assertEqual(result.stdout, "")

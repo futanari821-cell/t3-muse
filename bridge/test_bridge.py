@@ -64,26 +64,32 @@ def main() -> None:
         (base / name).mkdir(parents=True)
     # Only the trusted daemon environment selects installations. All test
     # tools and data live under an isolated home.
-    env = dict(os.environ, HOME=str(home))
+    env = dict(os.environ, HOME=str(home), USERPROFILE=str(home),
+               PYTHONUTF8="1")
     env["PATH"] = str(Path(sys.executable).parent) + os.pathsep + env["PATH"]
     for key in ("T3M_DB", "T3M_T3_HOME", "T3M_T3CLI"):
         env.pop(key, None)
+    if os.name == "nt":
+        # Windows tools run their CLI stub through the explicit env path.
+        env["T3M_T3CLI"] = str(home / ".t3" / "bin" / "t3.py")
     t3_home = home / ".t3"
     (t3_home / "userdata").mkdir(parents=True)
     (t3_home / "bin").mkdir()
     bridge = Path(__file__).with_name("bridge.py")
     proc = subprocess.Popen(
         [sys.executable, str(bridge)], env=env,
-        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+        encoding="utf-8", errors="replace")
     try:
         def roundtrip(req: dict, filename=None) -> dict:
             rid = filename or req["id"]
-            (base / "inbox" / f"{rid}.json").write_text(json.dumps(req))
+            (base / "inbox" / f"{rid}.json").write_text(
+                json.dumps(req), encoding="utf-8")
             out = base / "outbox" / f"{rid}.json"
             deadline = time.time() + 15
             while time.time() < deadline:
                 if out.exists():
-                    return json.loads(out.read_text())
+                    return json.loads(out.read_text(encoding="utf-8"))
                 if proc.poll() is not None:
                     raise AssertionError(
                         "bridge exited early: " + (proc.stdout.read() or ""))
@@ -93,6 +99,27 @@ def main() -> None:
         r = roundtrip({"id": "t-ping", "argv": ["bridge-ping"]})
         assert r["ok"] and r["exit_code"] == 0, r
         assert "pong" in r["stdout"], r
+
+        # A blocked .processing claim must not execute the request; once
+        # the blockage clears it runs exactly once.
+        blocked = base / "inbox" / "t-claim-blocked.json.processing"
+        blocked.mkdir()
+        (blocked / "keep").write_text("keep", encoding="utf-8")
+        (base / "inbox" / "t-claim-blocked.json").write_text(
+            json.dumps({"id": "t-claim-blocked", "argv": ["bridge-ping"]}),
+            encoding="utf-8")
+        time.sleep(3)
+        assert not (base / "outbox" / "t-claim-blocked.json").exists()
+        assert (base / "inbox" / "t-claim-blocked.json").exists()
+        shutil.rmtree(blocked)
+        claimed_out = base / "outbox" / "t-claim-blocked.json"
+        deadline = time.time() + 15
+        while not claimed_out.exists() and time.time() < deadline:
+            time.sleep(0.1)
+        assert claimed_out.exists()
+        assert json.loads(claimed_out.read_text(encoding="utf-8"))["ok"]
+        assert not (base / "inbox" / "t-claim-blocked.json").exists()
+        assert not (base / "inbox" / "t-claim-blocked.json.processing").exists()
 
         assert not (base / "notify.sqlite").exists()
         for cmd in (["musegadget", "send-user-msg", "hello"], ["python3", "notify.py"]):
@@ -109,21 +136,57 @@ def main() -> None:
 
         # Never follow an existing symlink when publishing a result.
         marker = base / "untouched"
-        marker.write_text("original")
-        (base / "outbox/.t-safe.tmp").symlink_to(marker)
+        marker.write_text("original", encoding="utf-8")
+        try:
+            (base / "outbox/.t-safe.tmp").symlink_to(marker)
+        except OSError as e:
+            assert os.name == "nt" and getattr(e, "winerror", None) == 1314, e
         r = roundtrip({"id": "t-safe", "argv": ["bridge-ping"]})
         assert r["ok"] and marker.read_text() == "original"
-        assert (base / "outbox/t-safe.json").stat().st_mode & 0o777 == 0o600
+        if os.name == "nt":
+            sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "tools"))
+            import t3a as _t3a
+            assert _t3a.is_private_path(str(base / "outbox/t-safe.json"))
+        else:
+            assert (base / "outbox/t-safe.json").stat().st_mode & 0o777 == 0o600
 
         for i, bad_id in enumerate(("x" * 251, "\ud800")):
             r = roundtrip({"id": bad_id, "argv": ["bridge-ping"]}, filename=f"bad-id-{i}")
             assert not r["ok"] and "invalid request id" in r["error"], r
 
+        if os.name == "nt":
+            for i, bad_id in enumerate((r"a\b", "a:b", "..", "CON", "nul.txt",
+                                        "NUL .x", "COM¹", "trailing.",
+                                        "trailing ", "y" * 210)):
+                r = roundtrip({"id": bad_id, "argv": ["bridge-ping"]},
+                              filename=f"win-bad-{i}")
+                assert not r["ok"] and "invalid request id" in r["error"], (bad_id, r)
+            # A case-only different done/ record must survive untouched.
+            sentinel = base / "done" / "COLLIDE.json"
+            sentinel.write_text("sentinel", encoding="utf-8")
+            r = roundtrip({"id": "collide", "argv": ["bridge-ping"]},
+                          filename="collide")
+            assert not r["ok"] and "collision" in r["error"], r
+            assert sentinel.read_text(encoding="utf-8") == "sentinel"
+            assert (base / "inbox" / "collide.json.failed").exists()
+            r = roundtrip({"id": "t-日本語", "argv": ["bridge-ping"]})
+            assert r["ok"], r
+
         # A link in the inbox must never stand in for a request.
-        marker.write_text(json.dumps({"argv": ["bridge-ping"]}))
-        (base / "inbox/symlink.json").symlink_to(marker)
-        assert roundtrip({"id": "t-after-link", "argv": ["bridge-ping"]})["ok"]
-        assert not json.loads((base / "outbox/symlink.json").read_text())["ok"]
+        marker.write_text(json.dumps({"argv": ["bridge-ping"]}), encoding="utf-8")
+        try:
+            (base / "inbox/symlink.json").symlink_to(marker)
+            assert roundtrip({"id": "t-after-link", "argv": ["bridge-ping"]})["ok"]
+            assert not json.loads((base / "outbox/symlink.json").read_text(encoding="utf-8"))["ok"]
+        except OSError as e:
+            assert os.name == "nt" and getattr(e, "winerror", None) == 1314, e
+        if os.name == "nt":
+            import _winapi
+            link_target = base / "link-target"
+            link_target.mkdir(exist_ok=True)
+            _winapi.CreateJunction(str(link_target), str(base / "inbox/junction.json"))
+            assert roundtrip({"id": "t-after-junction", "argv": ["bridge-ping"]})["ok"]
+            assert not json.loads((base / "outbox/junction.json").read_text(encoding="utf-8"))["ok"]
 
         # Neither results nor archived requests can replace the daemon config.
         r = roundtrip({"id": "../notify", "argv": ["bridge-ping"], "sender": "ssh"},
@@ -171,14 +234,18 @@ def main() -> None:
         assert r["ok"] and r["exit_code"] == 4, r
         assert "projection_threads" in r["stdout"], r
 
-        # our writer, against a fake t3 CLI
+        # our writer, against a fake t3 CLI (t3w imports its sibling t3a,
+        # so both must be in place before t3w.py first runs)
         shutil.copy(repo_root / "tools" / "t3w.py", tools_dir / "t3w.py")
+        shutil.copy(repo_root / "tools" / "t3a.py", tools_dir / "t3a.py")
         fake = t3_home / "bin/t3"
         fake.write_text(
             "#!/usr/bin/env python3\n"
             "import json, sys\n"
             "print(json.dumps({'argv': sys.argv[1:],"
-            " 'threadId': 'tid-123'}))\n")
+            " 'threadId': 'tid-123'}))\n", encoding="utf-8")
+        if os.name == "nt":
+            (t3_home / "bin" / "t3.py").write_bytes(fake.read_bytes())
         fake.chmod(0o755)
         r = roundtrip(dict(id="t-wstart",
                            argv=["python3", "t3w.py", "start",
@@ -233,7 +300,8 @@ def main() -> None:
         # project registration passes through; relative paths rejected
         r = roundtrip(dict(id="t-waddproj",
                            argv=["python3", "t3w.py", "add-project",
-                                 "/some/project", "--title", "Demo"]))
+                                 r"C:\some\project" if os.name == "nt"
+                                 else "/some/project", "--title", "Demo"]))
         assert r["ok"] and r["exit_code"] == 0, r
         added = json.loads(r["stdout"])
         assert added["argv"][:2] == ["project", "add"], added
@@ -241,6 +309,21 @@ def main() -> None:
                            argv=["python3", "t3w.py", "add-project",
                                  "relative/path"]))
         assert not r["ok"] and r["exit_code"] == 2, r
+
+        if os.name == "nt":
+            r = roundtrip(dict(id="t-waddwin",
+                               argv=["python3", "t3w.py", "add-project",
+                                     r"C:\日本語\repo", "--title", "Demo"]))
+            assert r["ok"] and r["exit_code"] == 0, r
+            added = json.loads(r["stdout"])
+            assert added["argv"][:2] == ["project", "add"], added
+            assert added["argv"][2] == r"C:\日本語\repo", added
+            for i, bad_path in enumerate((r"C:rel\path", r"\\server\share\repo",
+                                          r"\\.\pipe\x")):
+                r = roundtrip(dict(id=f"t-waddwinbad{i}",
+                                   argv=["python3", "t3w.py", "add-project",
+                                         bad_path]))
+                assert not r["ok"] and r["exit_code"] == 2, (bad_path, r)
 
         # the answer relay: validators reject before anything runs
         shutil.copy(repo_root / "tools" / "t3a.py", tools_dir / "t3a.py")
@@ -251,7 +334,9 @@ def main() -> None:
             "#!/usr/bin/env python3\n"
             "import os\n"
             f"open({str(env_seen)!r}, 'w').write(os.environ.get('T3M_DB', ''))\n"
-            f"print({sentinel!r})\n")
+            f"print({sentinel!r})\n", encoding="utf-8")
+        if os.name == "nt":
+            (t3_home / "bin" / "t3.py").write_bytes(fake_issue.read_bytes())
         fake_issue.chmod(0o755)
         request_id = ("runtime-request:provider:codex:provider-turn:"
                       "provider-turn%3Aabc:req_1")
@@ -310,13 +395,17 @@ def main() -> None:
         assert issued["issued"] is True, issued
         assert token_file.resolve().parent == tools_dir.resolve(), issued
         assert token_file.read_text().strip() == sentinel, issued
-        assert token_file.stat().st_mode & 0o777 == 0o600, issued
+        if os.name == "nt":
+            assert _t3a.is_private_path(str(token_file)), issued
+        else:
+            assert token_file.stat().st_mode & 0o777 == 0o600, issued
         assert env_seen.read_text() == "", "T3M_DB must not reach t3a"
         mailbox_files = [*base.joinpath("outbox").iterdir(),
                          *base.joinpath("done").iterdir()]
         assert mailbox_files, "the mailbox should hold results"
         for path in mailbox_files:
-            assert sentinel not in path.read_text(), path
+            if path.is_file():
+                assert sentinel not in path.read_text(encoding="utf-8"), path
         r = roundtrip({"id": "t-areissue",
                        "argv": ["python3", "t3a.py", "issue-token"]})
         assert r["ok"] and r["exit_code"] == 3, r
@@ -354,13 +443,17 @@ def main() -> None:
         assert json.loads(r["stderr"])["error"] == "T3_NOT_RUNNING", r
         assert env_seen.read_text() == "", "T3M_DB must not reach t3a"
         assert token_file.read_text() == current, r
-        assert token_file.stat().st_mode & 0o777 == 0o600, r
+        if os.name == "nt":
+            assert _t3a.is_private_path(str(token_file)), r
+        else:
+            assert token_file.stat().st_mode & 0o777 == 0o600, r
         temp_files = [p.name for p in tools_dir.iterdir()
                       if p.name.startswith(".t3a-token.")]
         assert temp_files == [], temp_files
         for path in [*base.joinpath("outbox").iterdir(),
                      *base.joinpath("done").iterdir()]:
-            assert sentinel not in path.read_text(), path
+            if path.is_file():
+                assert sentinel not in path.read_text(encoding="utf-8"), path
 
         print("bridge smoke test: OK")
     finally:
@@ -369,6 +462,15 @@ def main() -> None:
             proc.wait(timeout=5)
         except subprocess.TimeoutExpired:
             proc.kill()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
+        if proc.stdout is not None:
+            try:
+                proc.stdout.close()
+            except Exception:
+                pass
 
 
 if __name__ == "__main__":

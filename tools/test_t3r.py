@@ -169,11 +169,24 @@ def build_v2_fixture(path: Path) -> None:
     con.close()
 
 
+_ISOLATED_HOME = None
+
+
+def isolated_home() -> str:
+    global _ISOLATED_HOME
+    if _ISOLATED_HOME is None:
+        _ISOLATED_HOME = tempfile.mkdtemp(prefix="t3r-home-")
+    return _ISOLATED_HOME
+
+
 def run_t3r_on(db: Path, *args) -> tuple:
-    env = dict(os.environ, T3M_DB=str(db))
+    env = dict(os.environ, T3M_DB=str(db),
+               HOME=isolated_home(), USERPROFILE=isolated_home(),
+               PYTHONUTF8="1", PYTHONIOENCODING="utf-8")
     proc = subprocess.run(
         [sys.executable, str(T3R), *args],
-        env=env, capture_output=True, text=True, timeout=30)
+        env=env, capture_output=True, text=True,
+        encoding="utf-8", errors="replace", timeout=30)
     return proc.returncode, json.loads(proc.stdout), proc.stdout
 
 
@@ -235,6 +248,31 @@ def build_fixture(path: Path) -> None:
     )
     con.commit()
     con.close()
+
+
+class T3rSpecialPathTest(unittest.TestCase):
+    def test_health_and_status_read_only_with_special_chars(self):
+        # Spaces, Japanese, '#', '%' and (on Windows) backslashes in
+        # the path must survive the SQLite URI encoding.
+        root = Path(tempfile.mkdtemp(prefix="t3r-special-"))
+        db_dir = root / "日本語 space #hash %pct"
+        db_dir.mkdir()
+        path = db_dir / "statev2.sqlite"
+        build_fixture(path)
+        for command in ("health", "status"):
+            with self.subTest(command=command):
+                code, out, _ = run_t3r_on(path, command)
+                self.assertEqual(code, 0, out)
+                self.assertEqual(out["db"], str(path))
+                self.assertIn(out["open_mode"], ("ro", "ro+immutable"))
+                if command == "health":
+                    self.assertGreater(out["table_count"], 0)
+                    self.assertGreater(out["size_bytes"], 0)
+                else:
+                    self.assertEqual(out["source"], "legacy")
+                    self.assertEqual(out["counts"]["visible_threads"], 2)
+        self.assertFalse(Path(str(path) + "-wal").exists())
+        self.assertFalse(Path(str(path) + "-shm").exists())
 
 
 class T3rTest(unittest.TestCase):

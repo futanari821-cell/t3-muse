@@ -8,8 +8,9 @@ Please follow our [code of conduct](CODE_OF_CONDUCT.md).
 ## Set up a checkout
 
 You'll need Git, Node.js 24 or later with npm, and Python 3.9 or later.
-Use macOS for the live bridge. The tests also run on Linux. They use fixtures
-and stubs, so you can run them without installing the bridge or issuing a token.
+Use macOS or Windows for the live bridge. The tests also run on Linux.
+They use fixtures and stubs (including a stubbed registry on Windows),
+so you can run them without installing the bridge or issuing a token.
 There are no npm or Python dependencies to install.
 
 Fork the repository, then replace `YOUR-USERNAME` with your GitHub username.

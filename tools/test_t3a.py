@@ -12,9 +12,74 @@ import sys
 import tempfile
 import threading
 import unittest
+import unittest.mock
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import t3a  # noqa: E402
+
 T3A = Path(__file__).with_name("t3a.py")
+
+
+def grant_allow(path, sid="S-1-1-0", rights="GR"):
+    """Windows test helper: append an allow ACE (Everyone by default)."""
+    import ctypes
+    advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    advapi32.GetNamedSecurityInfoW.argtypes = [
+        ctypes.c_wchar_p, ctypes.c_int, ctypes.c_int,
+        ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_void_p)]
+    advapi32.GetNamedSecurityInfoW.restype = ctypes.c_ulong
+    advapi32.ConvertSecurityDescriptorToStringSecurityDescriptorW.argtypes = [
+        ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong,
+        ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(ctypes.c_ulong)]
+    advapi32.ConvertSecurityDescriptorToStringSecurityDescriptorW.restype = ctypes.c_bool
+    advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW.argtypes = [
+        ctypes.c_wchar_p, ctypes.c_ulong, ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_ulong)]
+    advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW.restype = ctypes.c_bool
+    advapi32.GetSecurityDescriptorDacl.argtypes = [
+        ctypes.c_void_p, ctypes.POINTER(ctypes.c_int),
+        ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(ctypes.c_int)]
+    advapi32.GetSecurityDescriptorDacl.restype = ctypes.c_bool
+    advapi32.SetNamedSecurityInfoW.argtypes = [
+        ctypes.c_wchar_p, ctypes.c_int, ctypes.c_int, ctypes.c_void_p,
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
+    advapi32.SetNamedSecurityInfoW.restype = ctypes.c_ulong
+    sd = ctypes.c_void_p()
+    err = advapi32.GetNamedSecurityInfoW(str(path), 1, 0x00000004, None, None,
+                                         None, None, ctypes.byref(sd))
+    assert err == 0, err
+    try:
+        text = ctypes.c_void_p()
+        size = ctypes.c_ulong(0)
+        ok = advapi32.ConvertSecurityDescriptorToStringSecurityDescriptorW(
+            sd, 1, 0x00000004, ctypes.byref(text), ctypes.byref(size))
+        assert ok
+        try:
+            sddl = ctypes.cast(text, ctypes.c_wchar_p).value
+        finally:
+            kernel32.LocalFree(text)
+    finally:
+        kernel32.LocalFree(sd)
+    new_sd = ctypes.c_void_p()
+    ok = advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW(
+        sddl + f"(A;;{rights};;;{sid})", 1, ctypes.byref(new_sd), None)
+    assert ok, ctypes.get_last_error()
+    try:
+        dacl = ctypes.c_void_p()
+        present, _defaulted = ctypes.c_int(), ctypes.c_int()
+        ok = advapi32.GetSecurityDescriptorDacl(
+            new_sd, ctypes.byref(present), ctypes.byref(dacl),
+            ctypes.byref(_defaulted))
+        assert ok and present.value
+        err = advapi32.SetNamedSecurityInfoW(
+            str(path), 1, 0x80000004, None, None, dacl, None)
+        assert err == 0, err
+    finally:
+        kernel32.LocalFree(new_sd)
 TOKEN = "T3A-SENTINEL-TOKEN.abc_123-XYZ"
 WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
@@ -380,6 +445,8 @@ class T3aCase(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="t3a-test-"))
         self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.home = self.tmp / "home"
+        self.home.mkdir()
         self.tools = self.tmp / "tools"
         self.tools.mkdir()
         shutil.copy(T3A, self.tools / "t3a.py")
@@ -395,11 +462,14 @@ class T3aCase(unittest.TestCase):
         full_env = dict(os.environ)
         full_env.update(T3M_T3CLI=str(self.cli),
                         T3M_T3_HOME=str(self.t3_home),
+                        HOME=str(self.home), USERPROFILE=str(self.home),
+                        PYTHONUTF8="1",
                         STUB_RECORD=str(self.record))
         full_env.update(env)
         proc = subprocess.run(
             [sys.executable, str(self.tools / "t3a.py"), *args],
-            env=full_env, capture_output=True, text=True, timeout=60)
+            env=full_env, capture_output=True, text=True,
+            encoding="utf-8", errors="replace", timeout=60)
         self.assertNotIn(TOKEN, proc.stdout)
         self.assertNotIn(TOKEN, proc.stderr)
         return proc
@@ -410,8 +480,20 @@ class T3aCase(unittest.TestCase):
         self.assertEqual(proc.returncode, exit_code)
 
     def write_token(self, mode=0o600):
-        self.token_file.write_text(TOKEN + "\n")
-        self.token_file.chmod(mode)
+        self.token_file.write_text(TOKEN + "\n", encoding="utf-8")
+        if os.name == "nt":
+            t3a.restrict_private_path(str(self.token_file), is_dir=False)
+            if mode & 0o077:
+                grant_allow(str(self.token_file), rights="GR")
+        else:
+            self.token_file.chmod(mode)
+
+    def assert_private(self, path):
+        if os.name == "nt":
+            self.assertTrue(t3a.is_private_path(str(path)),
+                            f"{path} should be private")
+        else:
+            self.assertEqual(stat.S_IMODE(Path(path).stat().st_mode), 0o600)
 
     def write_runtime(self, port, host="0.0.0.0"):
         (self.t3_home / "userdata" / "server-runtime.json").write_text(
@@ -430,7 +512,7 @@ class IssueTokenTest(T3aCase):
         proc = self.run_t3a("issue-token")
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertEqual(self.token_file.read_text().strip(), TOKEN)
-        self.assertEqual(stat.S_IMODE(self.token_file.stat().st_mode), 0o600)
+        self.assert_private(self.token_file)
         out = json.loads(proc.stdout)
         self.assertIs(out["issued"], True)
         self.assertEqual(out["token_path"], str(self.token_file))
@@ -453,10 +535,12 @@ class IssueTokenTest(T3aCase):
                   f"runpy.run_path({str(self.tools / 't3a.py')!r}, "
                   f"run_name='__main__')")
         env = dict(os.environ, T3M_T3CLI=str(self.cli),
+                   HOME=str(self.home), USERPROFILE=str(self.home),
                    STUB_RECORD=str(self.record))
         subprocess.run([sys.executable, "-c", script], env=env,
-                       capture_output=True, text=True, timeout=60)
-        self.assertEqual(stat.S_IMODE(self.token_file.stat().st_mode), 0o600)
+                       capture_output=True, text=True,
+                       encoding="utf-8", errors="replace", timeout=60)
+        self.assert_private(self.token_file)
 
     def test_refuses_to_overwrite(self):
         self.token_file.write_text("existing\n")
@@ -467,6 +551,14 @@ class IssueTokenTest(T3aCase):
 
     def test_refuses_a_symlink_in_the_way(self):
         target = self.tmp / "elsewhere"
+        if os.name == "nt":
+            import _winapi
+            target.mkdir()
+            _winapi.CreateJunction(str(target), str(self.token_file))
+            proc = self.run_t3a("issue-token")
+            self.assert_error(proc, "TOKEN_EXISTS", 3)
+            self.assertEqual(list(target.iterdir()), [])
+            return
         self.token_file.symlink_to(target)
         proc = self.run_t3a("issue-token")
         self.assert_error(proc, "TOKEN_EXISTS", 3)
@@ -530,7 +622,7 @@ class RenewTest(T3aCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertEqual(proc.stderr, "")
         self.assertEqual(self.token_file.read_text().strip(), NEW_TOKEN)
-        self.assertEqual(stat.S_IMODE(self.token_file.stat().st_mode), 0o600)
+        self.assert_private(self.token_file)
         out = json.loads(proc.stdout)
         self.assertIs(out["renewed"], True)
         return out
@@ -611,7 +703,8 @@ class RenewTest(T3aCase):
         self.server()
         self.renewed()
         seen = json.loads(self.temp_seen.read_text())
-        self.assertEqual(seen["mode"], 0o600)
+        if os.name != "nt":
+            self.assertEqual(seen["mode"], 0o600)
         self.assertEqual(len(seen["names"]), 1, "the temp file is in the folder")
         self.assertNotIn(NEW_TOKEN, seen["names"][0])
 
@@ -624,6 +717,7 @@ class RenewTest(T3aCase):
                   f"run_name='__main__')")
         env = dict(os.environ, T3M_T3CLI=str(self.cli),
                    T3M_T3_HOME=str(self.t3_home),
+                   HOME=str(self.home), USERPROFILE=str(self.home),
                    STUB_RECORD=str(self.record),
                    STUB_SESSIONS=str(self.sessions_file),
                    STUB_NEW_TOKEN=NEW_TOKEN,
@@ -633,10 +727,12 @@ class RenewTest(T3aCase):
                    STUB_TOKEN_FILE=str(self.token_file),
                    STUB_REVOKE_SAW=str(self.revoke_saw))
         proc = subprocess.run([sys.executable, "-c", script], env=env,
-                              capture_output=True, text=True, timeout=60)
+                              capture_output=True, text=True,
+                              encoding="utf-8", errors="replace", timeout=60)
         self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertEqual(json.loads(self.temp_seen.read_text())["mode"], 0o600)
-        self.assertEqual(stat.S_IMODE(self.token_file.stat().st_mode), 0o600)
+        if os.name != "nt":
+            self.assertEqual(json.loads(self.temp_seen.read_text())["mode"], 0o600)
+        self.assert_private(self.token_file)
 
     def test_an_expired_token_can_be_renewed(self):
         # Its session has already dropped out of the active list.
@@ -665,9 +761,18 @@ class RenewTest(T3aCase):
 
     def test_token_behind_a_symlink(self):
         real = self.tmp / "real-token"
-        real.write_text(TOKEN)
-        real.chmod(0o600)
-        self.token_file.symlink_to(real)
+        real.write_text(TOKEN, encoding="utf-8")
+        if os.name == "nt":
+            t3a.restrict_private_path(str(real), is_dir=False)
+            try:
+                self.token_file.symlink_to(real)
+            except OSError as e:
+                if getattr(e, "winerror", None) == 1314:
+                    self.skipTest("file symlinks need privilege")
+                raise
+        else:
+            real.chmod(0o600)
+            self.token_file.symlink_to(real)
         proc = self.renew()
         self.assert_error(proc, "TOKEN_INSECURE", 3)
         self.assertTrue(self.token_file.is_symlink())
@@ -783,7 +888,8 @@ class RenewTest(T3aCase):
         self.assertTrue(self.token_file.is_dir())
         self.assertEqual(self.revoked(), [NEW_SESSION])
 
-    @unittest.skipIf(os.geteuid() == 0, "root ignores folder permissions")
+    @unittest.skipIf(os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0),
+                     "root ignores folder permissions")
     def test_temp_file_cannot_be_created(self):
         self.server()
         self.tools.chmod(0o500)
@@ -947,9 +1053,18 @@ class ConnectionTest(T3aCase):
 
     def test_token_behind_a_symlink(self):
         real = self.tmp / "real-token"
-        real.write_text(TOKEN)
-        real.chmod(0o600)
-        self.token_file.symlink_to(real)
+        real.write_text(TOKEN, encoding="utf-8")
+        if os.name == "nt":
+            t3a.restrict_private_path(str(real), is_dir=False)
+            try:
+                self.token_file.symlink_to(real)
+            except OSError as e:
+                if getattr(e, "winerror", None) == 1314:
+                    self.skipTest("file symlinks need privilege")
+                raise
+        else:
+            real.chmod(0o600)
+            self.token_file.symlink_to(real)
         self.assert_error(self.run_t3a("pending"), "TOKEN_INSECURE", 3)
 
     def test_no_runtime_file(self):
@@ -965,6 +1080,16 @@ class ConnectionTest(T3aCase):
         self.write_token()
         self.write_runtime(3773)
         runtime = self.t3_home / "userdata" / "server-runtime.json"
+        if os.name == "nt":
+            grant_allow(str(runtime), rights="GW")
+            self.assert_error(self.run_t3a("pending"), "T3_NOT_LOCAL", 4)
+            moved = runtime.rename(runtime.with_suffix(".original"))
+            target_dir = self.tmp / "runtime-target"
+            target_dir.mkdir()
+            import _winapi
+            _winapi.CreateJunction(str(target_dir), str(runtime))
+            self.assert_error(self.run_t3a("pending"), "T3_NOT_LOCAL", 4)
+            return
         runtime.chmod(0o666)
         self.assert_error(self.run_t3a("pending"), "T3_NOT_LOCAL", 4)
         moved = runtime.rename(runtime.with_suffix(".original"))
@@ -973,7 +1098,10 @@ class ConnectionTest(T3aCase):
         self.assert_error(self.run_t3a("pending"), "T3_NOT_RUNNING", 4)
 
     def test_credential_must_be_a_regular_file(self):
-        os.mkfifo(self.token_file, 0o600)
+        if os.name == "nt":
+            self.token_file.mkdir()
+        else:
+            os.mkfifo(self.token_file, 0o600)
         self.assert_error(self.run_t3a("pending"), "TOKEN_INSECURE", 3)
 
     def test_server_down(self):
@@ -1200,6 +1328,251 @@ class AnswerTest(T3aCase):
         self.run_t3a("answer", APPROVAL_ID, "deny", "--user-approved")
         for request in server.requests:
             self.assertNotIn(TOKEN, json.dumps(request))
+
+
+@unittest.skipUnless(os.name == "nt", "Windows ACL and shim behavior")
+class WindowsSecurityTest(T3aCase):
+    def test_drive_abs_path_rules(self):
+        for good in (r"C:\foo\bar", "c:/foo", "C:\\", r"Z:\a b\c.exe"):
+            self.assertTrue(t3a.is_drive_abs_path(good), good)
+        for bad in (r"\\server\share", r"\\.\pipe\x", r"C:foo", r"C:\a\..\b",
+                    r"C:\a:b", 'C:\\a"b', "C:\\a|b", "", "C:", r"\foo", None, 7):
+            self.assertFalse(t3a.is_drive_abs_path(bad), bad)
+
+    def test_everyone_read_breaks_private_but_write_breaks_trusted(self):
+        self.write_token()
+        self.assertTrue(t3a.is_private_path(str(self.token_file)))
+        grant_allow(str(self.token_file), rights="GR")
+        self.assertFalse(t3a.is_private_path(str(self.token_file)))
+        self.assertTrue(t3a.is_trusted_path(str(self.token_file)),
+                        "read access for others stays trusted")
+        grant_allow(str(self.token_file), rights="GW")
+        self.assertFalse(t3a.is_trusted_path(str(self.token_file)))
+        self.assert_error(self.run_t3a("pending"), "TOKEN_INSECURE", 3)
+
+    def test_owner_rights_ace_is_accepted_once_owner_is_trusted(self):
+        self.write_token()
+        grant_allow(str(self.token_file), sid="S-1-3-4", rights="FA")
+        self.assertTrue(t3a.is_private_path(str(self.token_file)))
+        # The token is accepted; only the missing server is reported.
+        self.assert_error(self.run_t3a("pending"), "T3_NOT_RUNNING", 4)
+
+    def test_hardlinked_token_is_rejected(self):
+        self.write_token()
+        os.link(self.token_file, self.tmp / "hardlinked-token")
+        self.assert_error(self.run_t3a("pending"), "TOKEN_INSECURE", 3)
+
+    def test_junction_token_is_rejected(self):
+        import _winapi
+        target = self.tmp / "token-target-dir"
+        target.mkdir()
+        _winapi.CreateJunction(str(target), str(self.token_file))
+        self.assert_error(self.run_t3a("pending"), "TOKEN_INSECURE", 3)
+
+    def _shim_text(self, exe, entry, home, cli_value=None, run_exe=None,
+                   *, chcp=False, escape=True):
+        def esc(value):
+            text = str(value)
+            return text.replace("%", "%%") if escape else text
+
+        lines = [
+            "@echo off",
+            "rem Written by T3 Code: runs the desktop app's bundled t3 CLI.",
+            "setlocal EnableExtensions DisableDelayedExpansion",
+        ]
+        if chcp:
+            lines.append(
+                'for /f "tokens=2 delims=:." %%c in (\'chcp\') '
+                'do set "t3_codepage=%%c"')
+            lines.append("chcp 65001 >nul")
+        lines += [
+            f'set "T3CODE_CLI_PATH={esc(cli_value or exe)}"',
+            f'if not defined T3CODE_HOME set "T3CODE_HOME={esc(home)}"',
+            'set "ELECTRON_RUN_AS_NODE=1"',
+            'set "T3CODE_DESKTOP_CLI_LAUNCHER=1"',
+            f'if exist "{esc(exe)}" goto run',
+        ]
+        if chcp:
+            lines.append("chcp %t3_codepage% >nul")
+        lines += [
+            "echo T3 Code has moved or been removed. Open the app once to update this command. 1>&2",
+            "exit /b 127",
+            ":run",
+            f'"{esc(run_exe or exe)}" "{esc(entry)}" %*',
+            'set "t3_exit=%ERRORLEVEL%"',
+        ]
+        if chcp:
+            lines.append("chcp %t3_codepage% >nul")
+        lines.append("exit /b %t3_exit%")
+        return "\r\n".join(lines) + "\r\n"
+
+    def _fake_install(self, name="shim-app"):
+        app = self.tmp / name
+        (app / "resources").mkdir(parents=True)
+        exe = app / "T3 Code (Beta).exe"
+        exe.write_bytes(b"fake")
+        asar = app / "resources" / "server.asar"
+        asar.write_bytes(b"asar")
+        entry = str(asar) + r"\apps\server\dist\bin.mjs"
+        home = str(self.tmp / "fake-t3-home")
+        t3a.restrict_private_path(str(exe), is_dir=False)
+        t3a.restrict_private_path(str(asar), is_dir=False)
+        t3a.restrict_private_path(str(app / "resources"), is_dir=True)
+        t3a.restrict_private_path(str(app), is_dir=True)
+        return exe, asar, entry, home
+
+    def test_desktop_cli_shim_is_parsed_without_cmd(self):
+        exe, _asar, entry, home = self._fake_install()
+        shim = self.tmp / "t3.cmd"
+        shim.write_bytes(self._shim_text(str(exe), entry, home).encode())
+        with unittest.mock.patch.dict(os.environ):
+            os.environ.pop("T3M_T3_HOME", None)
+            os.environ.pop("T3CODE_HOME", None)
+            prefix, env = t3a.resolve_t3_cli(explicit=str(shim))
+        self.assertEqual(prefix, [str(exe), entry])
+        self.assertEqual(env["ELECTRON_RUN_AS_NODE"], "1")
+        self.assertEqual(env["T3CODE_DESKTOP_CLI_LAUNCHER"], "1")
+        self.assertEqual(env["T3CODE_HOME"], home)
+        self.assertTrue(env["T3CODE_CLI_PATH"])
+
+    def test_desktop_cli_shim_refusals(self):
+        exe, _asar, entry, home = self._fake_install()
+        cases = {
+            "arbitrary": "@echo off\r\nevil --run-anything\r\n",
+            "mismatched-exe": self._shim_text(
+                str(exe), entry, home,
+                run_exe=str(self.tmp / "other.exe")),
+            "lone-percent": self._shim_text(str(exe) + "%X", entry, home,
+                                             escape=False),
+            "no-asar": self._shim_text(str(exe), str(exe), home),
+            "missing-exe": self._shim_text(str(self.tmp / "nope.exe"),
+                                           entry, home),
+        }
+        for name, text in cases.items():
+            with self.subTest(name=name):
+                shim = self.tmp / f"t3-{name}.cmd"
+                shim.write_bytes(text.encode())
+                with self.assertRaises(t3a.T3aError) as caught:
+                    t3a._resolve_cli_invocation(str(shim), explicit=False)
+                self.assertEqual(caught.exception.code, "T3CLI_NOT_FOUND")
+        # The same refusal surfaces through the CLI, leaving no token file.
+        bad = self.tmp / "t3-arbitrary.cmd"
+        proc = self.run_t3a("issue-token", T3M_T3CLI=str(bad))
+        self.assert_error(proc, "T3CLI_NOT_FOUND", 5)
+        self.assertFalse(self.token_file.exists())
+
+    def test_desktop_cli_shim_codepage_and_percent_paths(self):
+        exe, _asar, entry, home = self._fake_install("T3 Code %app%")
+        for chcp in (False, True):
+            with self.subTest(chcp=chcp):
+                shim = self.tmp / f"t3-codepage-{chcp}.cmd"
+                shim.write_bytes(self._shim_text(
+                    str(exe), entry, home, chcp=chcp).encode("utf-8"))
+                self.assertIn("%%", shim.read_text(encoding="utf-8"))
+                with unittest.mock.patch.dict(os.environ):
+                    os.environ.pop("T3M_T3_HOME", None)
+                    os.environ.pop("T3CODE_HOME", None)
+                    prefix, env = t3a.resolve_t3_cli(explicit=str(shim))
+                self.assertEqual(prefix, [str(exe), entry])
+                self.assertEqual(env["T3CODE_HOME"], home)
+        valid = self._shim_text(str(exe), entry, home, chcp=True)
+        for_line = ('for /f "tokens=2 delims=:." %%c in (\'chcp\') '
+                    'do set "t3_codepage=%%c"')
+        ascii_text = self._shim_text(str(exe), entry, home)
+        variants = {
+            "drop-for": valid.replace(for_line + "\r\n", "", 1),
+            "drop-utf8": valid.replace("chcp 65001 >nul\r\n", "", 1),
+            "drop-restore": valid.replace(
+                "chcp %t3_codepage% >nul\r\nexit /b %t3_exit%",
+                "exit /b %t3_exit%", 1),
+            "modified-restore": valid.replace(
+                "chcp %t3_codepage% >nul", "chcp 65001 >nul"),
+            "ascii-with-restore": ascii_text.replace(
+                "echo T3 Code has moved",
+                "chcp %t3_codepage% >nul\r\necho T3 Code has moved", 1),
+        }
+        for name, text in variants.items():
+            with self.subTest(variant=name):
+                shim = self.tmp / f"t3-variant-{name}.cmd"
+                shim.write_bytes(text.encode("utf-8"))
+                with self.assertRaises(t3a.T3aError) as caught:
+                    t3a.resolve_t3_cli(explicit=str(shim))
+                self.assertEqual(caught.exception.code, "T3CLI_NOT_FOUND")
+
+    def test_desktop_cli_shim_untrusted_exe_and_asar_rejected(self):
+        exe, _asar, entry, home = self._fake_install("shim-app-untrusted")
+        grant_allow(str(exe), rights="GW")
+        shim = self.tmp / "t3-untrusted-exe.cmd"
+        shim.write_bytes(self._shim_text(str(exe), entry, home).encode())
+        with self.assertRaises(t3a.T3aError):
+            t3a.resolve_t3_cli(explicit=str(shim))
+        exe, asar, entry, home = self._fake_install("shim-app-untrusted2")
+        grant_allow(str(asar), rights="GW")
+        shim = self.tmp / "t3-untrusted-asar.cmd"
+        shim.write_bytes(self._shim_text(str(exe), entry, home).encode())
+        with self.assertRaises(t3a.T3aError):
+            t3a.resolve_t3_cli(explicit=str(shim))
+
+    def test_desktop_cli_shim_home_precedence(self):
+        exe, _asar, entry, home = self._fake_install("shim-app-home")
+        shim = self.tmp / "t3-home.cmd"
+        shim.write_bytes(self._shim_text(str(exe), entry, home).encode())
+        owner = str(self.tmp / "owner-home")
+        existing = str(self.tmp / "existing-home")
+        with unittest.mock.patch.dict(
+                os.environ, {"T3M_T3_HOME": owner, "T3CODE_HOME": existing}):
+            _prefix, env = t3a.resolve_t3_cli(explicit=str(shim))
+            self.assertEqual(env["T3CODE_HOME"], owner)
+        with unittest.mock.patch.dict(os.environ):
+            os.environ.pop("T3M_T3_HOME", None)
+            os.environ["T3CODE_HOME"] = existing
+            _prefix, env = t3a.resolve_t3_cli(explicit=str(shim))
+            self.assertNotIn("T3CODE_HOME", env)
+        with unittest.mock.patch.dict(os.environ):
+            os.environ.pop("T3M_T3_HOME", None)
+            os.environ.pop("T3CODE_HOME", None)
+            _prefix, env = t3a.resolve_t3_cli(explicit=str(shim))
+            self.assertEqual(env["T3CODE_HOME"], home)
+
+    def test_native_exe_requires_trusted_file_and_parent(self):
+        exe, _asar, _entry, _home = self._fake_install("shim-app-exe")
+        prefix, _env = t3a.resolve_t3_cli(explicit=str(exe))
+        self.assertEqual(prefix, [str(exe)])
+        grant_allow(str(exe), rights="GW")
+        with self.assertRaises(t3a.T3aError):
+            t3a.resolve_t3_cli(explicit=str(exe))
+        exe, _asar, _entry, _home = self._fake_install("shim-app-exe2")
+        grant_allow(str(exe.parent), rights="GW")
+        with self.assertRaises(t3a.T3aError):
+            t3a.resolve_t3_cli(explicit=str(exe))
+
+    def test_python_stub_needs_explicit_env(self):
+        stub = self.cli  # extensionless shebang stub from setUp
+        with self.assertRaises(t3a.T3aError) as caught:
+            t3a._resolve_cli_invocation(str(stub), explicit=False)
+        self.assertEqual(caught.exception.code, "T3CLI_NOT_FOUND")
+        prefix, _env = t3a._resolve_cli_invocation(str(stub), explicit=True)
+        self.assertEqual(prefix, [sys.executable, str(stub)])
+
+    def test_default_cli_falls_back_to_t3_exe(self):
+        home = self.tmp / "profile-home"
+        exe = home / ".t3" / "bin" / "t3.exe"
+        exe.parent.mkdir(parents=True)
+        exe.write_bytes(b"fake")
+        t3a.restrict_private_path(str(exe), is_dir=False)
+        t3a.restrict_private_path(str(exe.parent), is_dir=True)
+        with unittest.mock.patch.dict(os.environ):
+            os.environ.pop("T3M_T3CLI", None)
+            os.environ["USERPROFILE"] = str(home)
+            os.environ["HOME"] = str(home)
+            prefix, _env = t3a.t3_cli()
+            # An empty T3M_T3CLI is not explicit and falls back too.
+            os.environ["T3M_T3CLI"] = ""
+            prefix_empty, _env = t3a.resolve_t3_cli()
+        self.assertEqual([os.path.normpath(p) for p in prefix],
+                         [os.path.normpath(str(exe))])
+        self.assertEqual([os.path.normpath(p) for p in prefix_empty],
+                         [os.path.normpath(str(exe))])
 
 
 if __name__ == "__main__":

@@ -15,12 +15,17 @@ you check.
 
 See the Japanese diagram of chat requests and Gadget notifications
 ([SVG](gadget-notifications.ja.svg) · [PNG](gadget-notifications.ja.png)).
+The diagram illustrates the Mac/Linux route. On Windows there is no
+official or PR client (PR #702 is macOS-only); use the SSH route with
+Windows' bundled OpenSSH (`ssh.exe`) to a Linux host or VM with
+Bluetooth LE, or a `local` sender only with a separately installed
+compatible `.exe`.
 
 - **Chat requests.** Muse launches, messages and reads threads via T3
-  Connect MCP. The paired Mac's file mailbox provides local status,
+  Connect MCP. The paired machine's file mailbox provides local status,
   pending requests, answer relay and fallback tools. Only a human decides
   an answer or approval.
-- **Gadget notifications.** The Mac bridge subscribes to T3's local
+- **Gadget notifications.** The machine bridge subscribes to T3's local
   WebSocket and runs `musegadget send-user-msg` locally or over SSH.
   Log mode is a dry run. Verify live delivery in the intended chat.
 - **Verification.** Both paths use the same per-project thread and request
@@ -169,7 +174,8 @@ sudo musegadget doctor
 Then configure an SSH alias such as `gadget-vm` on the Mac. Verify the
 host key against the Linux host and set up noninteractive key-based login
 for the bridge user. On the Mac, test the exact remote command and stdin
-path the bridge needs.
+path the bridge needs. On Windows, configure the same alias for the
+bundled OpenSSH client and test it from Windows as the bridge user.
 
 ```sh
 printf '%s\n' 'Gadget delivery test' |
@@ -180,11 +186,12 @@ printf '%s\n' 'Gadget delivery test' |
 Confirm **Gadget delivery test** arrives in the intended Muse chat before
 continuing. A successful service check alone cannot confirm delivery.
 
-### 5. Configure the Mac bridge
+### 5. Configure the bridge
 
 Confirm the project scope and chat **before logging or sending titles**.
 Use a private, regular UTF-8 file at `~/t3-muse-bridge/notify.json`
-(mode `0600`, up to 16 KiB, unique keys). The file and bridge directory
+(mode `0600`, up to 16 KiB, unique keys; on Windows, a private NTFS ACL
+for the bridge user instead of `0600`). The file and bridge directory
 must belong to the daemon user with no symlinks or group/other writes.
 Keep any existing `project_id` in **every** example below. Omitting it
 includes all projects.
@@ -202,6 +209,12 @@ On the Mac, trigger a restart with the following command.
 
 ```sh
 touch "$HOME/t3-muse-bridge/restart-trigger/restart"
+```
+
+On Windows (PowerShell), create the same trigger with:
+
+```powershell
+New-Item -ItemType File -Force "$HOME\t3-muse-bridge\restart-trigger\restart"
 ```
 
 Check new lines in `~/t3-muse-bridge/bridge.log` for `notify: log enabled`,

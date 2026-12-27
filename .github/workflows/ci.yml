@@ -38,6 +38,9 @@ jobs:
           # production, so it sets the floor.
           - name: macOS, system Python
             os: macos-26
+          - name: Windows, Python 3.12
+            os: windows-latest
+            python: "3.12"
     steps:
       - name: System Python
         if: runner.os == 'macOS'
@@ -63,7 +66,7 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-python@v7
-        if: runner.os == 'Linux'
+        if: runner.os == 'Linux' || runner.os == 'Windows'
         with:
           python-version: ${{ matrix.python }}
       - uses: actions/setup-node@v7
@@ -71,6 +74,22 @@ jobs:
           node-version: "24"
       - name: Python in use
         run: |
+          if [ "$RUNNER_OS" = Windows ]; then
+            # setup-python puts the real interpreter first; a Microsoft Store
+            # python3.exe alias must never shadow it. Provide python3.exe
+            # beside the real python.exe when the install lacks one.
+            found="$(command -v python3 || true)"
+            case "$found" in
+              *[Ww]indows[Aa]pps*)
+                echo "::error title=Python in use::python3 is the Microsoft Store alias: $found"
+                exit 1 ;;
+            esac
+            if [ -z "$found" ]; then
+              python_dir="$(dirname "$(command -v python)")"
+              cp "$python_dir/python.exe" "$python_dir/python3.exe"
+              hash -r
+            fi
+          fi
           command -v python3
           python3 --version
           if [ "$RUNNER_OS" = macOS ] && [ "$(command -v python3)" != /usr/bin/python3 ]; then
@@ -109,6 +128,7 @@ jobs:
           python3 -c "import plistlib; plistlib.load(open('bridge/com.muse.t3bridge.plist','rb'))"
           python3 -c "import plistlib; plistlib.load(open('bridge/com.muse.t3bridge-restarter.plist','rb'))"
       - name: Shell syntax check
+        if: runner.os != 'Windows'
         run: sh -n bridge/restart-bridge.sh
       - name: Bridge smoke test
         run: python3 bridge/test_bridge.py

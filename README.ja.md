@@ -22,11 +22,11 @@ Muse がチャットで作業を管理し、T3 Code が実装する。質問に�
 
 **Gadget 通知は必須。** [セットアップの完了](setup.ja.md#完了の目安)には、Muse が新しい T3 スレッドの完了通知を指定のチャットで受け取り、ブリッジと MCP で結果を検証する必要がある。通知が届かない間は、ユーザーに聞かれたときだけ Muse が進捗を報告する。
 
-![Muse は T3 Connect MCP 経由で作業を依頼し、ペアリング済み Mac のファイルメールボックスで状態確認と承認の中継を行う。必須の Gadget 通知で Muse が起き、ブリッジと MCP で内容を検証する。](docs/architecture.ja.svg)
+![Muse は T3 Connect MCP 経由で作業を依頼し、ペアリング済みのマシンのファイルメールボックスで状態確認と承認の中継を行う。必須の Gadget 通知で Muse が起き、ブリッジと MCP で内容を検証する。](docs/architecture.ja.svg)
 
 **経路1: 操作系 (既定)。** Muse → カスタム MCP コネクタ → T3 Connect リレー → 環境の公式 MCP サーバー (`/mcp`) → T3 Code サーバー。本人が HTTPS の MCP URL を Muse に伝え、OAuth サインインを承認し、アクセスモードを選ぶ。読み取り専用でもスレッドの一覧と内容を確認できる。作業の依頼にはスレッドの起動とメッセージ送信の権限も必要。認可の有効期間は約 30 日。
 
-**経路2: ファイルメールボックス・ブリッジ。** Muse → ペアデバイス経由のファイルメールボックス `~/t3-muse-bridge` → ブリッジデーモン (launchd 常駐、許可リスト制) → 次のツールを実行する:
+**経路2: ファイルメールボックス・ブリッジ。** Muse → ペアデバイス経由のファイルメールボックス `~/t3-muse-bridge` → ブリッジデーモン (macOS は launchd、Windows は `win_supervisor.py`、許可リスト制) → 次のツールを実行する:
 
 - `t3r.py`: `statev2.sqlite` を読み取り専用で開き、スレッドの状態を取得する
 - `t3a.py`: 承認・質問への回答を中継する。中継するのはユーザーがチャットで決めた内容だけで、承認には `--user-approved` が必須
@@ -42,10 +42,11 @@ Muse がチャットで作業を管理し、T3 Code が実装する。質問に�
 - 待機表示がなくても `t3a pending` を読み、対象スレッドごとに MCP の `t3_pending_request` で質問の一覧と各質問の内容を取得する。MCP だけに現れる質問もある。両経路の結果を `request_id` で照合し、確認が不完全な場合は報告済み ID を保持する。
 - 完了したスレッドはブランチからプルリクエストを探し、あれば番号とリンクを報告する。
 
-**Gadget 通知の送信。** 本人の SDK トークンで [Gadget を設定](docs/gadget-notifications.ja.md#有効化と確認)し、`musegadget` を常駐させる。スマートフォンの Muse アプリで、メールボックス用の Mac とは別に Gadget をペアリングする。これにより Muse はサービスの実行ユーザーの権限でコマンドを実行し、ファイルを操作できる。
+**Gadget 通知の送信。** 本人の SDK トークンで [Gadget を設定](docs/gadget-notifications.ja.md#有効化と確認)し、`musegadget` を常駐させる。スマートフォンの Muse アプリで、メールボックス用のマシンとは別に Gadget をペアリングする。これにより Muse はサービスの実行ユーザーの権限でコマンドを実行し、ファイルを操作できる。
 
 - [公式クライアント](https://github.com/meta/muse-gadget-sdk/blob/main/linux/README.md) が対応しているのは **Linux** のみ。ペアリング用の Bluetooth LE が使える Linux 実機または VM に Mac のブリッジから SSH で接続する。
 - **macOS** での直接送信には、[muse-gadget-sdk PR #702](https://github.com/meta/muse-gadget-sdk/pull/702) の非公式ビルドか、導入済みの互換サービスを使う。
+- **Windows** 向けの公式クライアントも PR もない (PR #702 は macOS 専用)。上述の SSH 経路で Linux 実機・VM を使うか、別途導入した互換 `.exe` (ドライブ絶対パスが必須) があれば `local` 送信を使う。
 
 ブリッジが T3 のループバック WebSocket を購読し、質問・承認待ちの発生と解決、スレッドの完了・失敗・キャンセルを検知する。`notify.json` で `project_id` を省略すると、ユーザー自身が始めたスレッドを含む**全プロジェクト**が対象になる。ID を指定すると 1 プロジェクトに絞れる。切断時は自動再接続して履歴を照合するが、イベントを見逃すこともある。
 
@@ -53,10 +54,10 @@ Muse がチャットで作業を管理し、T3 Code が実装する。質問に�
 
 要点:
 
-- メールボックス経路では、Mac から Muse へ能動的に接続する手段はない。Muse がペアデバイス経由でファイルを置きに・取りに行く
+- メールボックス経路では、マシンから Muse へ能動的に接続する手段はない。Muse がペアデバイス経由でファイルを置きに・取りに行く
 - ブリッジはネットワークを待ち受けず、メールボックスからは許可リスト (`bridge-ping`、`t3r.py` の読み取り系、`t3w.py` のタスク依頼系、`t3a.py` の回答中継系) 以外は実行しない
 - DB への直接アクセスは読み取り専用のみ。T3 への作業依頼は公式 MCP が既定で、MCP が使えないときだけ T3 純正 CLI 経由 (`t3w.py`) を使う。どちらもユーザーの依頼に基づく場合に限る。権限承認への回答は `t3a.py` だけ。T3 の承認待ち・質問待ちへの回答は、ユーザーが決めた場合に限る
-- ブリッジは自分自身を再起動できないため、別の launchd ジョブが担当する。`~/t3-muse-bridge/restart-trigger` にファイルを置くと `restart-bridge.sh` が動き、ブリッジのジョブだけを再起動する。ブリッジ本体に `launchctl` の権限は増えない
+- ブリッジは自分自身を再起動できないため、別の監視役が担当する。macOS では launchd ジョブが `~/t3-muse-bridge/restart-trigger` のファイルを受けて `restart-bridge.sh` を実行し、Windows では `win_supervisor.py` 自身が同じフォルダを見張る。どちらも再起動するのはブリッジだけであり、ブリッジ本体に `launchctl` やサービスの権限は増えない
 
 CI が通り、ユーザーがマージを承認した後、Muse は PR を開いたスレッドの T3 に squash マージを依頼する。Muse 自身の GitHub アクセスではマージしない。
 
@@ -70,15 +71,15 @@ t3-muse のマージやリリースの後に、Muse に「**t3-muse のスキル
 https://raw.githubusercontent.com/mzkmnk-labs/t3-muse/main/muse/skills/t3-muse-sync/SKILL.ja.md を読んで、t3-muse のスキルを同期して。Sync がなければ追加して。
 ```
 
-Sync は `main` または指定したリリースタグのコミットを 1 つに固定し、4 つのスキルを照合する。変更点を要約し、ローカル編集の可能性があれば差分を見せて、置き換える前に確認する。配置先のファイルを SHA-256 で検証し、スキルごとに「最新」「更新済み」「ユーザーの判断が必要」のいずれかを報告する。Mac のブリッジやツールには触れない。
+Sync は `main` または指定したリリースタグのコミットを 1 つに固定し、4 つのスキルを照合する。変更点を要約し、ローカル編集の可能性があれば差分を見せて、置き換える前に確認する。配置先のファイルを SHA-256 で検証し、スキルごとに「最新」「更新済み」「ユーザーの判断が必要」のいずれかを報告する。マシンのブリッジやツールには触れない。
 
 ## 現在の構成
 
 | パス | 内容 |
 |---|---|
-| `bridge/` | Mac 常駐ブリッジ (経路2)。ペアデバイス経由のファイルメールボックスで、許可リストのコマンドだけを実行する。Gadget 通知を送信する (設計は `bridge/README.md`) |
-| `tools/` | Mac 側の自前ツール群で、ブリッジから実行する (経路2)。`t3r.py` は T3 Code の状態 DB を読み取り専用で引く最小リーダー (`schema` / `health` / `status`)。`t3w.py` は MCP が使えないときに T3 純正 `t3 thread` CLI 経由でタスク依頼を行うライター (`start` / `send` / `show` / `list` / `add-project`)。`t3a.py` は T3 の承認待ち・質問待ちへのユーザーの回答を中継する (`issue-token` / `renew` / `pending` / `answer`) |
-| `installer/`、`package.json` | npm パッケージ `@mzkmnk-labs/t3-muse`。ブリッジとツールを Mac に導入する、依存パッケージなしの Node CLI (`install` / `status` / `uninstall`) |
+| `bridge/` | マシン常駐ブリッジ (経路2)。ペアデバイス経由のファイルメールボックスで、許可リストのコマンドだけを実行する。Gadget 通知を送信する (設計は `bridge/README.md`) |
+| `tools/` | マシン側の自前ツール群で、ブリッジから実行する (経路2)。`t3r.py` は T3 Code の状態 DB を読み取り専用で引く最小リーダー (`schema` / `health` / `status`)。`t3w.py` は MCP が使えないときに T3 純正 `t3 thread` CLI 経由でタスク依頼を行うライター (`start` / `send` / `show` / `list` / `add-project`)。`t3a.py` は T3 の承認待ち・質問待ちへのユーザーの回答を中継する (`issue-token` / `renew` / `pending` / `answer`) |
+| `installer/`、`package.json` | npm パッケージ `@mzkmnk-labs/t3-muse`。ブリッジとツールをマシンに導入する、依存パッケージなしの Node CLI (`install` / `status` / `uninstall`) |
 | [`muse/skills/t3-muse-starter/`](muse/skills/t3-muse-starter/SKILL.ja.md) | セットアップを案内し、ブリッジ、MCP コネクタ、4 つのスキルと Gadget 通知の到達を確認する |
 | [`muse/skills/t3-muse-pm/`](muse/skills/t3-muse-pm/SKILL.ja.md) | 日々の作業を管理し、進捗の確認、本人の判断の中継、承認済みのマージの依頼を行う |
 | [`muse/skills/t3-muse-bridge/`](muse/skills/t3-muse-bridge/SKILL.ja.md) | メールボックスの依頼と返信の形式、許可コマンド、エラー、デーモンの操作方法を定める |
@@ -87,6 +88,8 @@ Sync は `main` または指定したリリースタグのコミットを 1 つ�
 ## 手動セットアップ
 
 [v2.0.0 のインストーラー](https://github.com/mzkmnk-labs/t3-muse/releases/tag/v2.0.0) は Mac 側のブリッジ（`notify.py` を含む）、ツール、2 つの LaunchAgent を導入する。本人のアカウントで T3 Code デスクトップ版を起動し、同じアカウントのターミナルで必要なコマンドを `sudo` なしで実行する。npm/npx 付きの Node.js 24 以上とシステム Python 3.9 以上が必要。
+
+> **バージョンについて:** `@2.0.0` は macOS 専用。Windows 対応は次回のリリースで提供される。それまではソースチェックアウトから導入する (`node installer/t3-muse.js install`)。Windows では管理者ではなく通常のアカウントで実行し、PATH 上の Python 3.9 以上 (または `T3M_PYTHON`) を用意する。インストーラーは `win_supervisor.py` を `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` に登録するため、ブリッジは起動時ではなくサインイン時に始まる。ブリッジとツールのフォルダには `chmod 0600` の代わりに非公開の NTFS ACL を付ける。再起動は PowerShell から `restart-trigger` にファイルを置くことで行い、停止は `python $HOME\t3-muse-bridge\win_supervisor.py --stop` で行う。セッションの失効は `& "$HOME\.t3\bin\t3.cmd" auth session list` の後 `& "$HOME\.t3\bin\t3.cmd" auth session revoke <session-id>` で行う。Windows の `add-project` は `C:\repo` のようなドライブ文字の絶対パスを受け付ける。
 
 ```sh
 npx @mzkmnk-labs/t3-muse@2.0.0 install            # ファイルの配置、2 つの LaunchAgent の load、動作確認
@@ -97,7 +100,7 @@ npx @mzkmnk-labs/t3-muse@2.0.0 uninstall --purge  # 確認のうえ、2 つの�
 
 `npm install` 時にこのパッケージのスクリプトは動かない。`install` コマンドが成功するには、Mac 上のメールボックス経由で `bridge-ping`、`t3r health`、`t3a pending` がすべて通る必要がある。Gadget SDK の導入や `notify.json` の作成は行わない。
 
-仕上げに [はじめ方](#はじめ方) の一文を Muse に送る。Muse はペアリング済みの Mac 経由で同じ確認を行い、T3 Connect の MCP 接続と 4 つのスキルを検証してから、Gadget の設定を案内する。ログや手動のテストメッセージだけでは T3 通知の到達を確認できない。
+仕上げに [はじめ方](#はじめ方) の一文を Muse に送る。Muse はペアリング済みのマシン経由で同じ確認を行い、T3 Connect の MCP 接続と 4 つのスキルを検証してから、Gadget の設定を案内する。ログや手動のテストメッセージだけでは T3 通知の到達を確認できない。
 
 Mac 上の t3a トークンは SDK トークンとは別のもの。t3a のトークンファイルがない場合、対話形式の `install` は `No t3a token found. Issue one now? [y/N]` と尋ねる。`y` のときだけメールボックス経由の `t3a.py issue-token` で発行し、`t3a pending` をやり直す。発行した内容 (スコープと 90 日の有効期間)、ファイルの場所、失効の手順を出力するが、トークンの値は出力しない。
 
@@ -155,8 +158,8 @@ python3 ~/t3-muse-tools/t3a.py issue-token                        # 再発行す
 
 **セキュリティ。**
 
-- トークンは Mac の外に出ない。`t3a.py` はループバックアドレスにだけ接続し、`server-runtime.json` のホストがローカルでなければ拒否する (`T3_NOT_LOCAL`)
-- トークンは表示されない。CLI の stdout は 0600 のファイルへ直接流し、CLI の stderr は捨てる。送信は `Authorization` ヘッダーだけで、コマンドラインや URL には載せない。メールボックスとその `done/` にも残らない
+- トークンはマシンの外に出ない。`t3a.py` はループバックアドレスにだけ接続し、`server-runtime.json` のホストがローカルでなければ拒否する (`T3_NOT_LOCAL`)
+- トークンは表示されない。CLI の stdout は非公開のファイル (macOS では 0600、Windows では保護された ACL) へ直接流し、CLI の stderr は捨てる。送信は `Authorization` ヘッダーだけで、コマンドラインや URL には載せない。メールボックスとその `done/` にも残らない
 - Muse はユーザーが決めた内容を中継するだけで、自分の判断では何も承認しない
 - トークンは実際の権限を持つ。2 つのスコープで許される操作 (スレッドの開始を含む) はすべて可能なので、ファイルがコピーされた恐れがあれば失効させること
 
